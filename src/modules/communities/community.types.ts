@@ -1,0 +1,77 @@
+export interface CommunityMembershipTierRecord {
+  id: string;
+  communityId: string;
+  name: string;
+  priceMonthly: number;
+  priceAnnual: number;
+  perks: string[];
+  activeMembersCount: number;
+  isFeatured?: boolean;
+}
+
+export interface CommunityAnnouncementRecord {
+  id: string;
+  communityId: string;
+  title: string;
+  content: string;
+  createdAt: string;
+  targetGroup: 'all' | 'members_only' | 'attendees';
+  authorName?: string;
+}
+
+export interface CheckInStaffRecord {
+  id: string;
+  communityId: string;
+  name: string;
+  email: string;
+  hashedPinCode: string;
+  pinSalt: string;
+  role: 'lead' | 'scanner' | 'support';
+  assignedEventIds: string[];
+  active: boolean;
+  createdAt: string;
+}
+
+export interface CommunityRecord {
+  id: string;
+  name: string;
+  handle: string;
+  description: string;
+  logoUrl: string;
+  coverUrl: string;
+  memberCount: number;
+  hostOwnerId: string;
+  locationCity: string;
+  membershipTiers: CommunityMembershipTierRecord[];
+  announcements: CommunityAnnouncementRecord[];
+  staffMembers: CheckInStaffRecord[];
+  createdAt: string;
+}
+
+export interface CreateCommunityDto {
+  name: string;
+  handle: string;
+  description: string;
+  locationCity?: string;
+  logoUrl?: string;
+  coverUrl?: string;
+}
+
+export interface AddStaffDto {
+  name: string;
+  email: string;
+  pinCode: string; // 4 to 6 digits
+  role: 'lead' | 'scanner' | 'support';
+  assignedEventIds?: string[];
+}
+
+export interface VerifyStaffPinDto {
+  communityId: string;
+  pinCode: string;
+}
+
+export interface CreateAnnouncementDto {
+  title: string;
+  content: string;
+  targetGroup?: 'all' | 'members_only' | 'attendees';
+}
