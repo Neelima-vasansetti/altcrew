@@ -13,6 +13,20 @@ import { MediaStorageService } from './media-storage.service';
 import { DatabaseService } from '../../database/db.service';
 
 export class AlbumService {
+  /** Replaces stored object references with short-lived pre-signed URLs for the client response. */
+  private static async signPhotos(photos: AlbumPhotoRecord[]): Promise<AlbumPhotoRecord[]> {
+    return Promise.all(
+      photos.map(async p => {
+        try {
+          return { ...p, uri: await MediaStorageService.resolveUrl(p.uri) };
+        } catch (e) {
+          console.error('[ALBUM] Failed to sign photo URL:', e);
+          return p;
+        }
+      })
+    );
+  }
+
   private static photos = new Map<string, AlbumPhotoRecord[]>(); // eventId -> photos
 
   static {
@@ -82,7 +96,7 @@ export class AlbumService {
       totalPhotos: photosList.length,
     };
 
-    return { metadata, photos: photosList };
+    return { metadata, photos: await this.signPhotos(photosList) };
   }
 
   /**
@@ -170,7 +184,7 @@ export class AlbumService {
       eventId,
       totalAlbumPhotos: allPhotos.length,
       photosFound: matchedPhotos.length,
-      matchedPhotos,
+      matchedPhotos: await this.signPhotos(matchedPhotos),
       averageConfidence,
       processingTimeMs,
       referenceImageProcessed: true,
@@ -242,7 +256,7 @@ export class AlbumService {
     DatabaseService.saveCollection(`album_${eventId}`, updated).catch(() => {});
 
     return {
-      uploaded: newPhotos,
+      uploaded: await this.signPhotos(newPhotos),
       totalInVault: updated.length,
     };
   }
@@ -276,6 +290,9 @@ export class AlbumService {
 
     const filtered = photosList.filter(p => p.id !== photoId);
     this.photos.set(eventId, filtered);
+    if (photo.uri.startsWith('storage://') || photo.uri.startsWith('/uploads/')) {
+      MediaStorageService.deletePhoto(photo.uri).catch(() => {});
+    }
   }
 
   /**

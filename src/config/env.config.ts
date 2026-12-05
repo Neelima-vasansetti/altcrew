@@ -81,6 +81,23 @@ export const ENV = {
     EXPO_API_URL: 'https://exp.host/--/api/v2/push/send',
   },
   STORAGE: {
+    // 'local' = disk under UPLOAD_DIR (default) | 's3' = any S3-compatible store (MinIO, AWS S3, GCS interop)
+    DRIVER: (process.env.STORAGE_DRIVER || 'local') as 'local' | 's3',
+    S3: {
+      ENDPOINT: process.env.S3_ENDPOINT || '', // internal endpoint, e.g. http://minio:9000 (empty for AWS)
+      // Endpoint embedded in signed URLs; must be reachable by clients. Defaults to ENDPOINT.
+      PUBLIC_ENDPOINT: process.env.S3_PUBLIC_ENDPOINT || process.env.S3_ENDPOINT || '',
+      REGION: process.env.S3_REGION || 'us-east-1',
+      BUCKET: process.env.S3_BUCKET || 'altcrew-media',
+      ACCESS_KEY: process.env.S3_ACCESS_KEY || '',
+      SECRET_KEY: process.env.S3_SECRET_KEY || '',
+      FORCE_PATH_STYLE: process.env.S3_FORCE_PATH_STYLE
+        ? process.env.S3_FORCE_PATH_STYLE === 'true'
+        : !!process.env.S3_ENDPOINT, // MinIO needs path-style
+      // Auto-expire objects after N days (S3 granularity is whole days); 0 disables the lifecycle rule.
+      EXPIRE_DAYS: parseInt(process.env.S3_EXPIRE_DAYS || '2', 10),
+      SIGNED_URL_TTL_SECONDS: parseInt(process.env.S3_SIGNED_URL_TTL_SECONDS || '900', 10),
+    },
     DATA_DIR: path.resolve(__dirname, '../../../data'),
     UPLOAD_DIR: path.resolve(__dirname, '../../../uploads'),
   },

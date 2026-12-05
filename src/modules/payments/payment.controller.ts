@@ -6,6 +6,7 @@ import { AuthenticatedRequest } from '../../middlewares/auth.middleware';
 import { AuthService } from '../auth/auth.service';
 import { UserRecord } from '../auth/auth.types';
 import { TicketService } from '../tickets/ticket.service';
+import { TicketRecord } from '../tickets/ticket.types';
 import { DatabaseService } from '../../database/db.service';
 import { ENV } from '../../config/env.config';
 
@@ -110,7 +111,7 @@ export class PaymentController {
           const pgResult = await DatabaseService.query('SELECT * FROM public.tickets WHERE order_id = $1 LIMIT 1', [orderId]);
           if (pgResult.rows[0]) {
             const r = pgResult.rows[0];
-            ticket = {
+            const fromDb: TicketRecord = {
               id: r.id,
               eventId: r.event_id,
               eventTitle: r.event_title || 'Alt Crew Athletics Event',
@@ -121,7 +122,7 @@ export class PaymentController {
               ticketTypeId: r.ticket_type_id,
               ticketTypeName: r.ticket_type_name,
               price: Number(r.price),
-              quantity: r.quantity || 1,
+              seats: Number(r.seats) || 1,
               selectedLevel: r.selected_level,
               nameVisibility: r.name_visibility,
               waiverSigned: true,
@@ -129,9 +130,14 @@ export class PaymentController {
               qrCode: r.qr_code,
               eventDate: r.event_date,
               eventDateDisplay: r.event_date_display,
+              eventTime: r.event_time,
+              eventLocation: r.event_location,
+              eventCoverImage: r.event_cover_image,
+              qrSignature: r.qr_signature,
               purchaseDate: r.purchase_date,
             };
-            TicketService.cacheTicket(ticket);
+            ticket = fromDb;
+            TicketService.cacheTicket(fromDb);
           }
         } catch {}
       }

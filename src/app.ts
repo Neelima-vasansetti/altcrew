@@ -66,14 +66,13 @@ app.use(express.urlencoded({ extended: true, limit: '25mb' }));
  */
 app.use('/uploads', express.static(ENV.STORAGE.UPLOAD_DIR));
 
+app.set('trust proxy', 1);
+
+
 /**
  * 4. General Application Rate Limiting
  */
-app.use(generalLimiter);
 
-/**
- * 5. Health Check Endpoint
- */
 app.get('/api/health', (req: Request, res: Response) => {
   res.status(200).json({
     status: 'ok',
@@ -82,6 +81,12 @@ app.get('/api/health', (req: Request, res: Response) => {
     uptimeSeconds: Math.floor(process.uptime()),
   });
 });
+
+/**
+ * 5. Health Check Endpoint
+ */
+
+app.use(generalLimiter);
 
 /**
  * 6. Module Routes
