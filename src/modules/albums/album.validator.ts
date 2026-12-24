@@ -12,10 +12,10 @@ export class AlbumValidator {
       return;
     }
 
-    if (uris.length > 5) {
+    if (uris.length > 25) {
       res.status(400).json({
         success: false,
-        error: { code: 'QUOTA_EXCEEDED', message: 'Maximum 5 photos allowed per upload batch.' },
+        error: { code: 'QUOTA_EXCEEDED', message: 'Maximum 25 photos allowed per upload batch.' },
       });
       return;
     }

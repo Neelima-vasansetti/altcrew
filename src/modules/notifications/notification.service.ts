@@ -1,86 +1,74 @@
 import { NotificationItem } from './notification.types';
+import { DatabaseService } from '../../database/db.service';
 
-const INITIAL_NOTIFICATIONS: NotificationItem[] = [
-  {
-    id: 'notif_wa_pass',
-    title: '💬 WHATSAPP PASS DISPATCHED',
-    subtitle: 'Verified pass & safety details sent from Alt Crew Official',
-    message: 'Your official ticket pass and pre-verified safety waiver details were delivered via Alt Crew Official WhatsApp to your registered mobile.',
-    category: 'whatsapp',
-    timestamp: new Date(Date.now() - 1000 * 60 * 12).toISOString(),
-    timeDisplay: '12m ago',
-    read: false,
-    actionScreen: '10_youre_in',
-    metadata: {
-      phone: '+91 95152 33587',
-      ticketId: 'ALT-TK-20413',
-    },
-  },
-  {
-    id: 'notif_ticket_confirmed',
-    title: '⚡ SPOT CONFIRMED · SUNDAY LONG RUN',
-    subtitle: 'Ticket Pass #ALT-TK-20413 · Fast & Spicy Pace Group',
-    message: 'Your spot is locked in for Sunday, 11 Oct at 06:00 AM. Meeting point: Cubbon Park Bandstand, Bengaluru.',
-    category: 'ticket',
-    timestamp: new Date(Date.now() - 1000 * 60 * 15).toISOString(),
-    timeDisplay: '15m ago',
-    read: false,
-    actionScreen: '12_my_tickets',
-    metadata: {
-      ticketId: 'ALT-TK-20413',
-      eventId: 'evt_sunday_long_run',
-    },
-  },
-  {
-    id: 'notif_waiver_verified',
-    title: '🛡️ WAIVER SIGNED & PRE-VERIFIED',
-    subtitle: 'Legal liability waiver v3.0 certified · No gate signing needed',
-    message: 'Your non-repudiation digital seal was sealed with SHA-256 integrity. Gate check-in is instantaneous.',
-    category: 'waiver',
-    timestamp: new Date(Date.now() - 1000 * 60 * 20).toISOString(),
-    timeDisplay: '20m ago',
-    read: false,
-    actionScreen: 'smart_waiver',
-    metadata: {
-      waiverVersion: '3.0',
-    },
-  },
-  {
-    id: 'notif_album_ready',
-    title: '📸 FLASH ALBUM IS READY (12 PHOTOS)',
-    subtitle: 'Official race & pace pack photos are live in the Vault',
-    message: 'Host and media volunteers published high-res photos. Available for high-res download for the next 24 hours.',
-    category: 'album',
-    timestamp: new Date(Date.now() - 1000 * 60 * 60 * 3).toISOString(),
-    timeDisplay: '3h ago',
-    read: true,
-    actionScreen: '14_flash_album',
-    metadata: {
-      eventId: 'evt_sunday_long_run',
-    },
-  },
-  {
-    id: 'notif_event_reminder',
-    title: '⏰ TOMORROW, 06:00 AM · SESSION REMINDER',
-    subtitle: 'Sunday Long Run starts at 6:00 AM · Hydrate well',
-    message: 'Cubbon Park Bandstand, Bengaluru. Look for the orange Alt Crew banner near the pavilion.',
-    category: 'reminder',
-    timestamp: new Date(Date.now() - 1000 * 60 * 60 * 8).toISOString(),
-    timeDisplay: '8h ago',
-    read: true,
-    actionScreen: '06_event_details',
-  },
-];
+type NotificationEmitter = (userId: string, notification: NotificationItem) => void;
+let notificationEmitter: NotificationEmitter | null = null;
+
+export const setNotificationEmitter = (emitter: NotificationEmitter): void => {
+  notificationEmitter = emitter;
+};
 
 class NotificationService {
-  private notifications: NotificationItem[] = [...INITIAL_NOTIFICATIONS];
+  private notifications: NotificationItem[] = [];
+  private initPromise: Promise<void> | null = null;
 
-  getNotifications(userId?: string): NotificationItem[] {
-    if (!userId) return [...this.notifications];
-    return this.notifications.filter((n) => !n.userId || n.userId === userId);
+  async init(): Promise<void> {
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.initialize();
+    return this.initPromise;
   }
 
-  addNotification(item: Partial<NotificationItem>): NotificationItem {
+  private async initialize(): Promise<void> {
+    try {
+      if (DatabaseService.isConnected()) {
+        const rows = await DatabaseService.loadNotificationsFromPg();
+        if (Array.isArray(rows) && rows.length > 0) {
+          this.notifications = rows.map((r: any) => ({
+            ...r,
+            timestamp: r.timestamp ? new Date(r.timestamp).toISOString() : new Date().toISOString(),
+          }));
+        }
+      }
+      if (!DatabaseService.isConnected() || this.notifications.length === 0) {
+        const cached = await DatabaseService.getCollection<NotificationItem>('notifications', []);
+        if (cached.length > 0) {
+          this.notifications = cached;
+        }
+      }
+    } catch (err) {
+      console.warn('[NOTIFICATION] Failed to hydrate notifications:', err);
+    }
+  }
+
+  async getNotifications(userId?: string): Promise<NotificationItem[]> {
+    if (!userId) return [];
+    await this.init();
+    if (DatabaseService.isConnected()) {
+      const rows = await DatabaseService.loadNotificationsFromPg();
+      this.notifications = rows.map((r: any) => ({
+        ...r,
+        timestamp: r.timestamp ? new Date(r.timestamp).toISOString() : new Date().toISOString(),
+      }));
+    }
+    return this.notifications.filter((n) => n.userId === userId);
+  }
+
+  async addNotification(item: Partial<NotificationItem>): Promise<NotificationItem> {
+    await this.init();
+    if (item.id) {
+      const existingById = this.notifications.find((n) => n.id === item.id);
+      if (existingById) return existingById;
+    }
+    const nowMs = Date.now();
+    const recentDup = this.notifications.find(
+      (n) =>
+        n.userId === item.userId &&
+        n.title === (item.title || 'NEW NOTIFICATION') &&
+        n.message === (item.message || '') &&
+        Math.abs(nowMs - new Date(n.timestamp || 0).getTime()) < 5000
+    );
+    if (recentDup) return recentDup;
+
     const newNotif: NotificationItem = {
       id: item.id || `notif_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       title: item.title || 'NEW NOTIFICATION',
@@ -96,28 +84,59 @@ class NotificationService {
     };
 
     this.notifications = [newNotif, ...this.notifications.filter((n) => n.id !== newNotif.id)];
+    await DatabaseService.saveNotificationToPg(newNotif).catch(() => {});
+    if (!DatabaseService.isConnected()) {
+      await DatabaseService.saveCollection('notifications', this.notifications).catch(() => {});
+    }
 
-    // Log dispatch (WhatsApp handled by frontend deep links, no server-side API calls)
     console.log(`[NOTIFICATION] New: ${newNotif.title} → ${newNotif.metadata?.phone || 'in-app'}`);
+
+    if (newNotif.userId && notificationEmitter) {
+      try {
+        notificationEmitter(newNotif.userId, newNotif);
+      } catch (e) {
+        console.warn('[NOTIFICATION] WebSocket emit warning:', e);
+      }
+    }
 
     return newNotif;
   }
 
-  markAsRead(id: string): boolean {
+  async markAsRead(id: string, userId?: string): Promise<boolean> {
+    await this.init();
     const target = this.notifications.find((n) => n.id === id);
-    if (target) {
-      target.read = true;
+    if (!target || (userId && target.userId !== userId)) {
+      return false;
+    }
+    if (target.read) {
       return true;
     }
-    return false;
+    target.read = true;
+    await DatabaseService.saveNotificationToPg(target).catch(() => {});
+    if (!DatabaseService.isConnected()) {
+      await DatabaseService.saveCollection('notifications', this.notifications).catch(() => {});
+    }
+    return true;
   }
 
-  markAllAsRead(userId?: string): void {
+  async markAllAsRead(userId?: string): Promise<void> {
+    if (!userId) return;
+    await this.init();
+    const updatedItems: NotificationItem[] = [];
     this.notifications.forEach((n) => {
-      if (!userId || !n.userId || n.userId === userId) {
+      if (n.userId === userId && !n.read) {
         n.read = true;
+        updatedItems.push(n);
       }
     });
+    if (DatabaseService.isConnected()) {
+      await DatabaseService.query(
+        'UPDATE public.notifications SET read = true WHERE user_id = $1 AND read = false;',
+        [userId]
+      ).catch(() => {});
+    } else if (updatedItems.length > 0) {
+      await DatabaseService.saveCollection('notifications', this.notifications).catch(() => {});
+    }
   }
 }
 

@@ -402,6 +402,7 @@ CREATE TABLE IF NOT EXISTS shoes (
   distance_km         NUMERIC(8, 2) NOT NULL DEFAULT 0.00,
   wear_threshold_km   NUMERIC(8, 2) NOT NULL DEFAULT 800.00,
   is_current          BOOLEAN NOT NULL DEFAULT false,
+  photo_url           TEXT,
   runs                JSONB NOT NULL DEFAULT '[]'::jsonb,   -- Array of ShoeRunLogRecord
   created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()

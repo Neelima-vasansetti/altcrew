@@ -24,6 +24,7 @@ export interface PaymentBookingRecord {
   signatureSvg?: string;
   waiverFingerprint?: string;
   waiverVersion?: string;
+  questionnaireAnswers?: Array<{ id?: string; question: string; answer: string }>;
   razorpayOrderId: string;
   razorpayPaymentId?: string;
   ticketId?: string;
@@ -56,6 +57,7 @@ export class PaymentBookingService {
       signatureSvg: row.signature_svg || undefined,
       waiverFingerprint: row.waiver_fingerprint || undefined,
       waiverVersion: row.waiver_version || undefined,
+      questionnaireAnswers: Array.isArray(row.questionnaire_answers) ? row.questionnaire_answers : undefined,
       razorpayOrderId: row.razorpay_order_id,
       razorpayPaymentId: row.razorpay_payment_id || undefined,
       ticketId: row.ticket_id || undefined,
@@ -73,11 +75,11 @@ export class PaymentBookingService {
           id, event_id, event_title, event_date, event_date_display, ticket_type_id,
           ticket_type_name, user_id, user_name, user_phone, user_email, amount_paise,
           currency, seats, selected_level, name_visibility, signature_record_id,
-          signature_svg, waiver_fingerprint, waiver_version, razorpay_order_id, status,
+          signature_svg, waiver_fingerprint, waiver_version, questionnaire_answers, razorpay_order_id, status,
           created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-          $17, $18, $19, $20, $21, $22, $23, $24
+          $17, $18, $19, $20, $21::jsonb, $22, $23, $24, $25
         )`,
         [
           booking.id, booking.eventId, booking.eventTitle, booking.eventDate,
@@ -87,6 +89,7 @@ export class PaymentBookingService {
           booking.seats, booking.selectedLevel, booking.nameVisibility,
           booking.signatureRecordId || null, booking.signatureSvg || null,
           booking.waiverFingerprint || null, booking.waiverVersion || null,
+          JSON.stringify(booking.questionnaireAnswers || []),
           booking.razorpayOrderId, booking.status, booking.createdAt, booking.updatedAt,
         ]
       );

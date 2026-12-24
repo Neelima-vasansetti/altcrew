@@ -1,11 +1,12 @@
-import { Request, Response } from 'express';
+import { Response } from 'express';
 import { notificationService } from './notification.service';
 import { PushNotificationService } from './push.service';
+import { AuthenticatedRequest } from '../../middlewares/auth.middleware';
 
 export class NotificationController {
-  static getNotifications(req: Request, res: Response) {
-    const userId = (req as any).user?.sub || (req as any).user?.id;
-    const list = notificationService.getNotifications(userId);
+  static async getNotifications(req: AuthenticatedRequest, res: Response) {
+    const userId = req.user!.sub;
+    const list = await notificationService.getNotifications(userId);
     res.json({
       success: true,
       data: list,
@@ -13,10 +14,10 @@ export class NotificationController {
     });
   }
 
-  static createNotification(req: Request, res: Response) {
+  static async createNotification(req: AuthenticatedRequest, res: Response) {
     const item = req.body;
-    const userId = (req as any).user?.sub || (req as any).user?.id;
-    const created = notificationService.addNotification({
+    const userId = req.user!.sub;
+    const created = await notificationService.addNotification({
       ...item,
       userId,
     });
@@ -26,18 +27,25 @@ export class NotificationController {
     });
   }
 
-  static markAsRead(req: Request, res: Response) {
+  static async markAsRead(req: AuthenticatedRequest, res: Response) {
     const { id } = req.params;
-    notificationService.markAsRead(id);
+    const userId = req.user!.sub;
+    const updated = await notificationService.markAsRead(id, userId);
+    if (!updated) {
+      return res.status(404).json({
+        success: false,
+        error: { code: 'NOTIFICATION_NOT_FOUND', message: 'Notification not found for this user.' },
+      });
+    }
     res.json({
       success: true,
       message: 'Marked as read',
     });
   }
 
-  static markAllAsRead(req: Request, res: Response) {
-    const userId = (req as any).user?.sub || (req as any).user?.id;
-    notificationService.markAllAsRead(userId);
+  static async markAllAsRead(req: AuthenticatedRequest, res: Response) {
+    const userId = req.user!.sub;
+    await notificationService.markAllAsRead(userId);
     res.json({
       success: true,
       message: 'All marked as read',
@@ -47,8 +55,8 @@ export class NotificationController {
   /**
    * Registers an Expo Push token for background/lock-screen event alerts.
    */
-  static async registerPushToken(req: Request, res: Response) {
-    const userId = (req as any).user?.sub || (req as any).user?.id || req.body.userId || 'usr_athlete_1';
+  static async registerPushToken(req: AuthenticatedRequest, res: Response) {
+    const userId = req.user!.sub;
     const { token, deviceType } = req.body;
 
     if (!token) {

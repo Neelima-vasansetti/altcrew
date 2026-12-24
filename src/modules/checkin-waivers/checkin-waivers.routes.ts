@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { CheckInWaiverController } from './checkin-waivers.controller';
 import { CheckInWaiverValidator } from './checkin-waivers.validator';
-import { requireAuth, optionalAuth } from '../../middlewares/auth.middleware';
+import { requireAuth } from '../../middlewares/auth.middleware';
 
 const waiverRouter = Router();
 const checkinRouter = Router();
@@ -11,7 +11,7 @@ const checkinRouter = Router();
  */
 waiverRouter.post(
   '/pre-booking-sign',
-  optionalAuth,
+  requireAuth,
   CheckInWaiverValidator.validatePreBookingSignWaiver,
   CheckInWaiverController.signPreBookingWaiver
 );
@@ -25,16 +25,19 @@ waiverRouter.post(
 
 waiverRouter.get(
   '/records/:ticketId',
+  requireAuth,
   CheckInWaiverController.getWaiverRecord
 );
 
 waiverRouter.get(
   '/records/:ticketId/certificate',
+  requireAuth,
   CheckInWaiverController.getWaiverCertificate
 );
 
 waiverRouter.get(
   '/events/:eventId/stats',
+  requireAuth,
   CheckInWaiverController.getEventWaiverStats
 );
 
@@ -43,13 +46,14 @@ waiverRouter.get(
  */
 checkinRouter.post(
   '/verify',
-  optionalAuth,
+  requireAuth,
   CheckInWaiverValidator.validateCheckIn,
   CheckInWaiverController.performGateCheckIn
 );
 
 checkinRouter.post(
   '/sync-queue',
+  requireAuth,
   CheckInWaiverValidator.validateSyncQueue,
   CheckInWaiverController.syncOfflineQueue
 );

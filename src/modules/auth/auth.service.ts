@@ -6,6 +6,7 @@ import { ENV } from '../../config/env.config';
 import { revokedTokens } from '../../middlewares/auth.middleware';
 import { SmsService } from './sms.service';
 import { DatabaseService } from '../../database/db.service';
+import { MediaStorageService } from '../albums/media-storage.service';
 import {
   AuthResponse,
   AuthTokens,
@@ -37,8 +38,36 @@ export class AuthService {
       for (const u of dbUsers) {
         this.users.set(u.id, u);
       }
-      if (dbUsers.length > 0) {
-        console.log(`[AUTH]  Loaded ${dbUsers.length} athlete user(s) directly from PostgreSQL.`);
+      if (DatabaseService.isConnected()) {
+        await DatabaseService.query(`
+          CREATE TABLE IF NOT EXISTS public.revoked_tokens (
+            token TEXT PRIMARY KEY,
+            revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+        `).catch(() => {});
+        const revRes = await DatabaseService.query('SELECT token FROM public.revoked_tokens;').catch(() => ({ rows: [] as any[] }));
+        for (const r of revRes.rows || []) {
+          if (r.token) revokedTokens.add(r.token);
+        }
+      }
+      if (!DatabaseService.isConnected()) {
+        const cachedUsers = await DatabaseService.getCollection<UserRecord>('users', []);
+        for (const u of cachedUsers) {
+          if (!this.users.has(u.id) && (u as any).isActive !== false) {
+            this.users.set(u.id, u);
+          }
+        }
+        const persistedRevoked = await DatabaseService.getCollection<{ id?: string; token?: string }>(
+          'revoked_tokens',
+          []
+        );
+        for (const entry of persistedRevoked) {
+          const val = entry?.token || entry?.id;
+          if (val) revokedTokens.add(val);
+        }
+      }
+      if (this.users.size > 0) {
+        console.log(`[AUTH] Loaded ${this.users.size} athlete user(s) from storage.`);
       }
     } catch (e) {
       console.warn('[AUTH] Warning syncing users from PostgreSQL:', e);
@@ -50,16 +79,42 @@ export class AuthService {
    */
   static async getUserProfile(userId: string, decodedFallback?: any): Promise<UserRecord> {
     let user = this.users.get(userId);
+    if (!user && DatabaseService.isConnected()) {
+      try {
+        const dbUsers = await DatabaseService.loadUsersFromPg();
+        for (const u of dbUsers) {
+          this.users.set(u.id, u);
+        }
+        user = this.users.get(userId);
+      } catch {}
+    }
     if (!user) {
-      // Resilient fallback: Restore user from decoded token payload or create safe default
+      try {
+        const persisted = await DatabaseService.findById<UserRecord>('users', userId);
+        if (persisted) {
+          this.users.set(persisted.id, persisted);
+          return persisted;
+        }
+      } catch {}
+    }
+    if (!user) {
+      if (!decodedFallback) {
+        throw {
+          statusCode: 404,
+          code: 'USER_NOT_FOUND',
+          message: `User '${userId}' was not found.`,
+        };
+      }
+      // Resilient fallback only when caller holds a cryptographically verified JWT payload
       const contact = decodedFallback?.contact || (userId.includes('@') ? userId : undefined);
       const isEmail = contact ? contact.includes('@') : false;
       user = {
         id: userId,
-        name: contact ? (isEmail ? contact.split('@')[0] : 'AltCrew Athlete') : 'AltCrew Athlete',
-        phone: decodedFallback?.contactType === 'phone' ? contact : (!isEmail && contact ? contact : '+91 95152 33587'),
+        name: contact && isEmail ? contact.split('@')[0] : '',
+        phone: decodedFallback?.contactType === 'phone' ? contact : (!isEmail && contact ? contact : undefined),
         email: decodedFallback?.contactType === 'email' ? contact : (isEmail ? contact : undefined),
-        activityInterests: ['Running'],
+        activityInterests: [],
+        savedEventIds: [],
         defaultNameVisibility: true,
         role: decodedFallback?.role || 'attendee',
         createdAt: new Date().toISOString(),
@@ -104,7 +159,24 @@ export class AuthService {
   static async requestOtp(dto: RequestOtpDto): Promise<{ message: string; expiresIn: number; devCode?: string }> {
     const now = Date.now();
     const contactKey = this.normalizeContact(dto.contact, dto.type);
-    const existingSession = this.otpSessions.get(contactKey);
+    let existingSession = this.otpSessions.get(contactKey);
+    if (!existingSession && DatabaseService.isConnected()) {
+      try {
+        const res = await DatabaseService.query(
+          'SELECT hashed_otp, salt, expires_at, attempts, last_sent_at FROM public.otp_sessions WHERE contact = $1 LIMIT 1;',
+          [contactKey]
+        );
+        if (res.rows[0]) {
+          existingSession = {
+            hashedOtp: res.rows[0].hashed_otp,
+            salt: res.rows[0].salt,
+            expiresAt: Number(res.rows[0].expires_at),
+            attempts: Number(res.rows[0].attempts) || 0,
+            lastSentAt: Number(res.rows[0].last_sent_at) || 0,
+          };
+        }
+      } catch {}
+    }
 
     // Cooldown check (prevent spamming within 30 seconds)
     if (existingSession && now - existingSession.lastSentAt < ENV.OTP.RESEND_COOLDOWN_SECONDS * 1000) {
@@ -132,6 +204,20 @@ export class AuthService {
     };
 
     this.otpSessions.set(contactKey, session);
+    if (DatabaseService.isConnected()) {
+      await DatabaseService.query(
+        `INSERT INTO public.otp_sessions (contact, contact_type, hashed_otp, salt, expires_at, attempts, last_sent_at)
+         VALUES ($1, $2, $3, $4, $5, 0, $6)
+         ON CONFLICT (contact) DO UPDATE SET
+           contact_type = EXCLUDED.contact_type,
+           hashed_otp = EXCLUDED.hashed_otp,
+           salt = EXCLUDED.salt,
+           expires_at = EXCLUDED.expires_at,
+           attempts = 0,
+           last_sent_at = EXCLUDED.last_sent_at;`,
+        [contactKey, dto.type, hashedOtp, salt, session.expiresAt, session.lastSentAt]
+      ).catch(() => {});
+    }
 
     // Dispatch OTP via SMTP for email, or real SMS for phone numbers
     if (dto.type === 'email') {
@@ -158,12 +244,27 @@ export class AuthService {
   static async verifyOtp(dto: VerifyOtpDto): Promise<AuthResponse> {
     const now = Date.now();
     const contactKey = this.normalizeContact(dto.contact, dto.type);
-    const session = this.otpSessions.get(contactKey);
-    const isDevMasterValid =
-      ENV.NODE_ENV === 'development' &&
-      (dto.otp === '123456' || dto.otp === '000000' || dto.otp === '574384');
+    let session = this.otpSessions.get(contactKey);
+    if (!session && DatabaseService.isConnected()) {
+      try {
+        const res = await DatabaseService.query(
+          'SELECT hashed_otp, salt, expires_at, attempts, last_sent_at FROM public.otp_sessions WHERE contact = $1 LIMIT 1;',
+          [contactKey]
+        );
+        if (res.rows[0]) {
+          session = {
+            hashedOtp: res.rows[0].hashed_otp,
+            salt: res.rows[0].salt,
+            expiresAt: Number(res.rows[0].expires_at),
+            attempts: Number(res.rows[0].attempts) || 0,
+            lastSentAt: Number(res.rows[0].last_sent_at) || 0,
+          };
+          this.otpSessions.set(contactKey, session);
+        }
+      } catch {}
+    }
 
-    if (!session && !isDevMasterValid) {
+    if (!session) {
       throw {
         statusCode: 400,
         code: 'NO_OTP_REQUESTED',
@@ -171,46 +272,55 @@ export class AuthService {
       };
     }
 
-    if (session) {
-      // Check expiry
-      if (now > session.expiresAt) {
-        this.otpSessions.delete(contactKey);
-        throw {
-          statusCode: 400,
-          code: 'OTP_EXPIRED',
-          message: 'Verification code has expired. Please request a new code.',
-        };
-      }
-
-      // Check brute-force attempts
-      if (session.attempts >= ENV.OTP.MAX_VERIFY_ATTEMPTS) {
-        this.otpSessions.delete(contactKey);
-        throw {
-          statusCode: 429,
-          code: 'MAX_ATTEMPTS_EXCEEDED',
-          message: 'Maximum verification attempts exceeded. Please request a new code.',
-        };
-      }
-
-      // Increment attempts counter
-      session.attempts += 1;
-
-      // Verify OTP using constant-time hash comparison (allow 123456 in dev mode for quick testing)
-      const incomingHashed = CryptoUtil.hashSha256(dto.otp, session.salt);
-      const isCryptoValid = CryptoUtil.timingSafeEqual(incomingHashed, session.hashedOtp);
-      const isValid = isCryptoValid || isDevMasterValid;
-
-      if (!isValid) {
-        const remaining = ENV.OTP.MAX_VERIFY_ATTEMPTS - session.attempts;
-        throw {
-          statusCode: 400,
-          code: 'INVALID_OTP',
-          message: `Incorrect verification code. ${remaining} attempt(s) remaining.`,
-        };
-      }
-
-      // Successful verification: clear OTP session to prevent reuse
+    // Check expiry
+    if (now > session.expiresAt) {
       this.otpSessions.delete(contactKey);
+      if (DatabaseService.isConnected()) {
+        DatabaseService.query('DELETE FROM public.otp_sessions WHERE contact = $1;', [contactKey]).catch(() => {});
+      }
+      throw {
+        statusCode: 400,
+        code: 'OTP_EXPIRED',
+        message: 'Verification code has expired. Please request a new code.',
+      };
+    }
+
+    // Check brute-force attempts
+    if (session.attempts >= ENV.OTP.MAX_VERIFY_ATTEMPTS) {
+      this.otpSessions.delete(contactKey);
+      if (DatabaseService.isConnected()) {
+        DatabaseService.query('DELETE FROM public.otp_sessions WHERE contact = $1;', [contactKey]).catch(() => {});
+      }
+      throw {
+        statusCode: 429,
+        code: 'MAX_ATTEMPTS_EXCEEDED',
+        message: 'Maximum verification attempts exceeded. Please request a new code.',
+      };
+    }
+
+    // Increment attempts counter
+    session.attempts += 1;
+    if (DatabaseService.isConnected()) {
+      DatabaseService.query('UPDATE public.otp_sessions SET attempts = $2 WHERE contact = $1;', [contactKey, session.attempts]).catch(() => {});
+    }
+
+    // Verify OTP using constant-time hash comparison
+    const incomingHashed = CryptoUtil.hashSha256(dto.otp, session.salt);
+    const isValid = CryptoUtil.timingSafeEqual(incomingHashed, session.hashedOtp);
+
+    if (!isValid) {
+      const remaining = ENV.OTP.MAX_VERIFY_ATTEMPTS - session.attempts;
+      throw {
+        statusCode: 400,
+        code: 'INVALID_OTP',
+        message: `Incorrect verification code. ${remaining} attempt(s) remaining.`,
+      };
+    }
+
+    // Successful verification: clear OTP session to prevent reuse
+    this.otpSessions.delete(contactKey);
+    if (DatabaseService.isConnected()) {
+      DatabaseService.query('DELETE FROM public.otp_sessions WHERE contact = $1;', [contactKey]).catch(() => {});
     }
 
     // Find or provision user
@@ -219,13 +329,13 @@ export class AuthService {
 
     if (!user) {
       isNewUser = true;
-      const defaultName = dto.name?.trim() || (dto.type === 'email' ? dto.contact.split('@')[0] : (dto.role === 'organiser' ? 'Host Captain' : 'AltCrew Athlete'));
+      const defaultName = dto.name?.trim() || (dto.type === 'email' ? dto.contact.split('@')[0] : '');
       user = {
         id: crypto.randomUUID(),
         name: defaultName,
         phone: dto.type === 'phone' ? dto.contact : undefined,
         email: dto.type === 'email' ? dto.contact : undefined,
-        activityInterests: dto.interests || ['Running'],
+        activityInterests: dto.interests || [],
         defaultNameVisibility: true,
         role: dto.role || 'attendee',
         createdAt: new Date().toISOString(),
@@ -235,8 +345,10 @@ export class AuthService {
       DatabaseService.upsert('users', user).catch((e) => console.error('[DB] User upsert error:', e));
     } else {
       let changed = false;
-      if (dto.name && dto.name.trim() && user.name !== dto.name.trim()) {
-        user.name = dto.name.trim();
+      const placeholderNames = new Set(['athlete', 'altcrew athlete', 'host captain', 'host', 'guest', 'user']);
+      const incomingName = dto.name?.trim() || '';
+      if (incomingName && !placeholderNames.has(incomingName.toLowerCase()) && user.name !== incomingName) {
+        user.name = incomingName;
         changed = true;
       }
       if (dto.role && user.role !== dto.role) {
@@ -255,9 +367,12 @@ export class AuthService {
 
     // Retrieve host portal metadata across all devices
     const hostPortal = await this.getHostPortalData(dto.contact);
+    const resolvedAvatar = user.avatarUrl
+      ? await MediaStorageService.resolveUrl(user.avatarUrl)
+      : user.avatarUrl;
 
     return {
-      user,
+      user: { ...user, avatarUrl: resolvedAvatar },
       tokens,
       isNewUser,
       hostPortal,
@@ -272,41 +387,25 @@ export class AuthService {
     const cleanPhone = this.normalizeContact(contact, 'phone');
     const user = this.findUserByContact(contact, 'phone');
 
-    // 1. Find community in PostgreSQL or in-memory
-    let communities: any[] = [];
-    try {
-      communities = await DatabaseService.loadCommunitiesFromPg();
-    } catch {
-      communities = await DatabaseService.getCollection<any>('communities', []);
-    }
+    // 1. Find community in cached PG collection
+    const communities = await DatabaseService.getCollection<any>('communities', []);
 
-    // Match community by hostPhone, hostOwnerId, or user ID
+    // Match community strictly by hostPhone or hostOwnerId (never by display name)
     let crew = communities.find((c: any) => {
       const cPhone = c.hostPhone ? this.normalizeContact(c.hostPhone, 'phone') : '';
       if (cPhone && cPhone === cleanPhone) return true;
       if (user && c.hostOwnerId === user.id) return true;
-      if (cleanPhone === '9515233587' && (c.handle === 'stridecollective' || c.name?.toLowerCase().includes('stride'))) return true;
       return false;
     });
 
-    if (!crew && cleanPhone === '9515233587' && communities.length > 0) {
-      crew = communities.find((c: any) => c.handle === 'stridecollective') || communities[0];
-    }
-
-    // 2. Find events in PostgreSQL or in-memory
-    let allEvents: any[] = [];
-    try {
-      allEvents = await DatabaseService.loadEventsFromPg();
-    } catch {
-      allEvents = await DatabaseService.getCollection<any>('events', []);
-    }
+    // 2. Find events in cached PG collection
+    const allEvents = await DatabaseService.getCollection<any>('events', []);
 
     const hostEvents = allEvents.filter((e: any) => {
       const ePhone = e.hostPhone ? this.normalizeContact(e.hostPhone, 'phone') : '';
       if (ePhone && ePhone === cleanPhone) return true;
+      if (user && e.hostOwnerId && e.hostOwnerId === user.id) return true;
       if (crew && e.communityId === crew.id) return true;
-      if (crew && e.communityName?.toLowerCase() === crew.name?.toLowerCase()) return true;
-      if (user && e.hostName?.toLowerCase() === user.name?.toLowerCase()) return true;
       return false;
     });
 
@@ -331,14 +430,20 @@ export class AuthService {
 
     const isHost = Boolean(crew || hostEvents.length > 0 || user?.role === 'organiser');
 
+    const resolvedUserAvatar = user?.avatarUrl
+      ? await MediaStorageService.resolveUrl(user.avatarUrl)
+      : user?.avatarUrl;
+
     return {
       isHost,
-      user: user || {
-        id: `usr_${cleanPhone}`,
-        name: crew?.name || 'Host Captain',
-        phone: contact,
-        role: 'organiser',
-      },
+      user: user
+        ? { ...user, avatarUrl: resolvedUserAvatar }
+        : {
+            id: `usr_${cleanPhone}`,
+            name: crew?.name || '',
+            phone: contact,
+            role: 'organiser',
+          },
       crew: crew || null,
       events: hostEvents,
       activeEvent: hostEvents[0] || null,
@@ -370,7 +475,25 @@ export class AuthService {
       };
     }
 
-    const user = this.users.get(decoded.sub);
+    let user = this.users.get(decoded.sub);
+    if (!user && DatabaseService.isConnected()) {
+      try {
+        const dbUsers = await DatabaseService.loadUsersFromPg();
+        for (const u of dbUsers) {
+          this.users.set(u.id, u);
+        }
+        user = this.users.get(decoded.sub);
+      } catch {}
+    }
+    if (!user) {
+      try {
+        const persisted = await DatabaseService.findById<UserRecord>('users', decoded.sub);
+        if (persisted) {
+          this.users.set(persisted.id, persisted);
+          user = persisted;
+        }
+      } catch {}
+    }
     if (!user) {
       throw {
         statusCode: 404,
@@ -388,22 +511,150 @@ export class AuthService {
    */
   static async updateProfile(userId: string, updates: UpdateProfileDto, decodedFallback?: any): Promise<UserRecord> {
     const user = await this.getUserProfile(userId, decodedFallback);
+    const nextUpdates: UpdateProfileDto = { ...updates };
+    const placeholderNames = new Set(['athlete', 'altcrew athlete', 'host captain', 'host', 'guest', 'user']);
+
+      if (typeof nextUpdates.name === 'string') {
+      const trimmedName = nextUpdates.name.trim();
+      if (!trimmedName || placeholderNames.has(trimmedName.toLowerCase())) {
+        // Never overwrite an already-set real user name with an empty or placeholder label
+        delete nextUpdates.name;
+      } else {
+        nextUpdates.name = trimmedName;
+      }
+    }
+    if (Array.isArray(nextUpdates.savedEventIds)) {
+      nextUpdates.savedEventIds = Array.from(
+        new Set(nextUpdates.savedEventIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+      );
+    }
+
+    if (typeof nextUpdates.email === 'string') {
+      const trimmedEmail = nextUpdates.email.trim().toLowerCase();
+      if (!trimmedEmail) {
+        delete nextUpdates.email;
+      } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+        throw {
+          statusCode: 400,
+          code: 'INVALID_EMAIL',
+          message: 'Please enter a valid email address.',
+        };
+      } else {
+        nextUpdates.email = trimmedEmail;
+      }
+    }
+
+    if (nextUpdates.gender !== undefined) {
+      const allowedGenders = new Set(['woman', 'man', 'non_binary', 'prefer_not_to_say']);
+      if (!allowedGenders.has(nextUpdates.gender)) {
+        delete nextUpdates.gender;
+      }
+    }
+
+    if (typeof nextUpdates.dateOfBirth === 'string') {
+      const dob = nextUpdates.dateOfBirth.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dob)) {
+        delete nextUpdates.dateOfBirth;
+      } else {
+        nextUpdates.dateOfBirth = dob;
+      }
+    }
+
+    if (nextUpdates.preferredRadiusKm !== undefined) {
+      const rawRadius = Number(nextUpdates.preferredRadiusKm);
+      if (Number.isFinite(rawRadius)) {
+        nextUpdates.preferredRadiusKm = Math.max(1, Math.min(100, Math.round(rawRadius)));
+      } else {
+        delete nextUpdates.preferredRadiusKm;
+      }
+    }
+
+    if (typeof nextUpdates.avatarUrl === 'string' && nextUpdates.avatarUrl.trim().length > 0) {
+      const trimmedAvatar = nextUpdates.avatarUrl.trim();
+      const canonicalMatch = trimmedAvatar.match(/^(?:storage:\/\/|https?:\/\/[^/]+\/uploads\/|\/?uploads\/)(photos\/[^?#]+)/i);
+      if (canonicalMatch?.[1]) {
+        nextUpdates.avatarUrl = `storage://${canonicalMatch[1]}`;
+      } else if (trimmedAvatar.startsWith('data:image/') || trimmedAvatar.length > 500) {
+        try {
+          const stored = await MediaStorageService.savePhoto(trimmedAvatar, `avatar_${userId}.jpg`);
+          nextUpdates.avatarUrl = stored.url;
+        } catch (e) {
+          console.warn('[AUTH] Failed to persist avatar upload:', (e as any)?.message || e);
+        }
+      }
+    }
 
     const updated: UserRecord = {
       ...user,
-      ...updates,
+      ...nextUpdates,
+      id: user.id,
       updatedAt: new Date().toISOString(),
     };
 
     this.users.set(userId, updated);
-    return updated;
+    await DatabaseService.upsert('users', updated).catch((e) =>
+      console.error('[AUTH] Failed to persist updated profile:', e)
+    );
+    const resolvedAvatar = updated.avatarUrl
+      ? await MediaStorageService.resolveUrl(updated.avatarUrl)
+      : updated.avatarUrl;
+    return { ...updated, avatarUrl: resolvedAvatar };
+  }
+
+  /**
+   * Saves or unsaves an event ID in the user's PostgreSQL profile.
+   */
+  static async setSavedEvent(
+    userId: string,
+    eventId: string,
+    shouldSave: boolean,
+    decodedFallback?: any
+  ): Promise<{ savedEventIds: string[]; isSaved: boolean }> {
+    const user = await this.getUserProfile(userId, decodedFallback);
+    const existing = Array.isArray(user.savedEventIds) ? user.savedEventIds : [];
+    const nextSavedIds = shouldSave
+      ? Array.from(new Set([eventId, ...existing]))
+      : existing.filter((id) => id !== eventId);
+
+    const updated: UserRecord = {
+      ...user,
+      savedEventIds: nextSavedIds,
+      updatedAt: new Date().toISOString(),
+    };
+    this.users.set(userId, updated);
+    await DatabaseService.upsert('users', updated).catch((e) =>
+      console.error('[AUTH] Failed to persist saved events:', e)
+    );
+    return {
+      savedEventIds: nextSavedIds,
+      isSaved: shouldSave,
+    };
+  }
+
+  private static async persistRevokedToken(token: string): Promise<void> {
+    if (!token) return;
+    revokedTokens.add(token);
+    if (DatabaseService.isConnected()) {
+      await DatabaseService.query(
+        'INSERT INTO public.revoked_tokens (token) VALUES ($1) ON CONFLICT (token) DO NOTHING;',
+        [token]
+      ).catch(() => {});
+      return;
+    }
+    await DatabaseService.upsert('revoked_tokens', {
+      id: token,
+      token,
+      revokedAt: new Date().toISOString(),
+    }).catch(() => {});
   }
 
   /**
    * Logs out user by revoking the current access token.
    */
-  static async logout(token: string): Promise<{ message: string }> {
-    revokedTokens.add(token);
+  static async logout(token?: string): Promise<{ message: string }> {
+    if (token) {
+      await this.persistRevokedToken(token);
+    }
     return { message: 'Successfully signed out and session invalidated.' };
   }
 
@@ -413,8 +664,19 @@ export class AuthService {
    * (retentionStatus: 'retained_legal_hold', retentionPeriod: 'pending_determination').
    */
   static async deleteAccount(userId: string, currentToken: string): Promise<{ message: string; waiversRetained: boolean }> {
-    revokedTokens.add(currentToken);
+    if (currentToken) {
+      await this.persistRevokedToken(currentToken);
+    }
     this.users.delete(userId);
+    if (DatabaseService.isConnected()) {
+      await DatabaseService.query('DELETE FROM shoes WHERE user_id = $1;', [userId]).catch(() => {});
+      await DatabaseService.query(
+        'UPDATE app_users SET is_active = false, updated_at = NOW() WHERE id = $1;',
+        [userId]
+      ).catch(() => {});
+    }
+    await DatabaseService.remove('users', userId).catch(() => {});
+    await DatabaseService.saveCollection('users', Array.from(this.users.values())).catch(() => {});
     // Explicitly note: Signed waiver audit records in CheckInWaiverService are kept under statutory retention hold
     return {
       message: 'Account data and active sessions have been permanently deleted. Statutory liability waivers remain securely preserved under legal hold.',

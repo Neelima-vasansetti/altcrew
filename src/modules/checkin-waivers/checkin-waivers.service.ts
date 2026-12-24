@@ -20,6 +20,48 @@ export class CheckInWaiverService {
   private static userEventSignatures = new Map<string, SignedWaiverAuditRecord>(); // `${userId}:${eventId}` -> record
   private static processedSyncIds = new Set<string>(); // Idempotency cache for offline queue items
 
+  private static mapWaiverRow(row: any): SignedWaiverAuditRecord {
+    return {
+      id: row.id,
+      waiverId: row.waiver_id || 'waiver_default',
+      eventId: row.event_id,
+      ticketId: row.ticket_id || undefined,
+      userId: row.user_id,
+      userName: row.user_name,
+      userContact: row.user_contact || undefined,
+      version: row.version || '1.0',
+      signedAt: row.signed_at ? new Date(row.signed_at).toISOString() : new Date().toISOString(),
+      isImmutable: true,
+      signatureSvg: row.signature_svg || '',
+      wordingFingerprint: row.wording_fingerprint || '',
+      exactWordingSigned: row.exact_wording_signed || '',
+      auditHashDigest: row.audit_hash_digest || '',
+      retentionStatus: row.retention_status || 'retained_legal_hold',
+      retentionPeriod: row.retention_period || 'pending_determination',
+      eventTitle: row.event_title || undefined,
+      eventDate: row.event_date || undefined,
+      eventLocation: row.event_location || undefined,
+    };
+  }
+
+  static async init(): Promise<void> {
+    if (!DatabaseService.isConnected()) return;
+    try {
+      const res = await DatabaseService.query('SELECT * FROM public.signed_waivers ORDER BY signed_at DESC;');
+      for (const row of res.rows || []) {
+        const rec = this.mapWaiverRow(row);
+        this.signedWaivers.set(rec.id, rec);
+        if (rec.ticketId) this.signedWaivers.set(rec.ticketId, rec);
+        if (rec.userId && rec.eventId) this.userEventSignatures.set(`${rec.userId}:${rec.eventId}`, rec);
+      }
+      if (this.signedWaivers.size > 0) {
+        console.log(`[WAIVERS] Hydrated ${this.signedWaivers.size} waiver record(s) from PostgreSQL.`);
+      }
+    } catch (e: any) {
+      console.warn('[WAIVERS] Init warning:', e?.message || e);
+    }
+  }
+
   /**
    * Pre-booking Electronic Waiver Signing:
    * Mandatory signing step executed AFTER ticket tier selection and BEFORE payment creation.
@@ -111,7 +153,7 @@ export class CheckInWaiverService {
 
     this.signedWaivers.set(recordId, record);
     this.userEventSignatures.set(existingKey, record);
-    DatabaseService.upsert('signed_waivers', record).catch(() => {});
+    await DatabaseService.saveSignedWaiverToPg(record);
 
     return record;
   }
@@ -150,6 +192,12 @@ export class CheckInWaiverService {
     if (record) {
       record.ticketId = ticketId;
       this.signedWaivers.set(ticketId, record);
+    }
+    if (DatabaseService.isConnected() && signatureRecordId) {
+      DatabaseService.query(
+        'UPDATE public.signed_waivers SET ticket_id = $2 WHERE id = $1;',
+        [signatureRecordId, ticketId]
+      ).catch(() => {});
     }
   }
 
@@ -200,7 +248,9 @@ export class CheckInWaiverService {
     };
 
     this.signedWaivers.set(dto.ticketId, record);
+    this.signedWaivers.set(record.id, record);
     this.userEventSignatures.set(`${user.id}:${dto.eventId}`, record);
+    await DatabaseService.saveSignedWaiverToPg(record);
 
     // Seal the pass: update waiver status on the ticket
     await TicketService.markWaiverSigned(dto.ticketId, dto.version);
@@ -209,10 +259,23 @@ export class CheckInWaiverService {
   }
 
   /**
-   * Retrieves an immutable signed waiver record by ticket ID.
+   * Retrieves an immutable signed waiver record by ticket ID (memory + PG fallback).
    */
   static async getWaiverRecord(ticketId: string): Promise<SignedWaiverAuditRecord> {
-    const record = this.signedWaivers.get(ticketId);
+    let record = this.signedWaivers.get(ticketId);
+    if (!record && DatabaseService.isConnected()) {
+      try {
+        const res = await DatabaseService.query(
+          'SELECT * FROM public.signed_waivers WHERE ticket_id = $1 OR id = $1 LIMIT 1;',
+          [ticketId]
+        );
+        if (res.rows[0]) {
+          record = this.mapWaiverRow(res.rows[0]);
+          this.signedWaivers.set(record.id, record);
+          if (record.ticketId) this.signedWaivers.set(record.ticketId, record);
+        }
+      } catch {}
+    }
     if (!record) {
       throw {
         statusCode: 404,
@@ -221,6 +284,33 @@ export class CheckInWaiverService {
       };
     }
     return record;
+  }
+
+  private static async recordCheckInAuditInPg(entry: {
+    ticketId: string;
+    eventId: string;
+    attendeeName: string;
+    verifiedBy: string;
+    checkedInAt: string;
+    scannerUserId?: string;
+    scannerRole?: string;
+  }): Promise<void> {
+    if (!DatabaseService.isConnected()) return;
+    await DatabaseService.query(
+      `INSERT INTO public.check_ins
+        (id, ticket_id, event_id, attendee_name, status, checked_in_at, verified_by, scanner_user_id, scanner_role)
+       VALUES ($1, $2, $3, $4, 'checked_in', $5, $6, $7, $8);`,
+      [
+        `chk_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        entry.ticketId,
+        entry.eventId,
+        entry.attendeeName,
+        new Date(entry.checkedInAt),
+        entry.verifiedBy,
+        entry.scannerUserId || null,
+        entry.scannerRole || null,
+      ]
+    ).catch((e: any) => console.warn('[CHECKIN] PG audit insert note:', e?.message || e));
   }
 
   /**
@@ -234,35 +324,57 @@ export class CheckInWaiverService {
     dto: GateCheckInDto,
     scannerUser?: UserRecord
   ): Promise<GateCheckInResult> {
-    // 1. Authorization Gate: Only a host or manager of the event's community can scan
-    if (scannerUser) {
+    // 1. Authorization Gate: Only an authenticated host, co-host, or community staff can scan
+    if (!scannerUser) {
+      return {
+        success: false,
+        message: 'Unauthorized: Authentication is required to verify gate check-ins.',
+        ticketId: dto.ticketId,
+        attendeeName: 'Unauthorized',
+        status: 'unauthorized',
+        checkedInAt: new Date().toISOString(),
+        verifiedBy: 'Unauthorized Scanner',
+      };
+    }
+
+    let event;
+    try {
+      event = await EventService.getEventById(dto.eventId);
+    } catch {
+      return {
+        success: false,
+        message: `Invalid event '${dto.eventId}' for gate check-in.`,
+        ticketId: dto.ticketId,
+        attendeeName: 'Unknown',
+        status: 'invalid_ticket',
+        checkedInAt: new Date().toISOString(),
+        verifiedBy: scannerUser.name || 'Gate Scanner',
+      };
+    }
+
+    let isAuthorized = await EventService.isEventAuthorized(event, scannerUser);
+    if (!isAuthorized && event.communityId) {
       try {
-        const event = await EventService.getEventById(dto.eventId);
         const community = await CommunityService.getCommunityById(event.communityId);
-
-        const isCommunityOwner = community.hostOwnerId === scannerUser.id;
-        const isCommunityStaff = community.staffMembers.some(
-          s => (s.id === scannerUser.id || s.email === scannerUser.email) && s.active
+        const scannerEmail = scannerUser.email?.toLowerCase();
+        isAuthorized = community.staffMembers.some(
+          (s) =>
+            s.active &&
+            (s.id === scannerUser.id || (scannerEmail && s.email?.toLowerCase() === scannerEmail))
         );
-        const isOrganiserRole = scannerUser.role === 'organiser';
-        const isEventHost =
-          event.hostName.toLowerCase() === scannerUser.name.toLowerCase() ||
-          event.hostName === scannerUser.id;
+      } catch {}
+    }
 
-        if (!isCommunityOwner && !isCommunityStaff && !isOrganiserRole && !isEventHost) {
-          return {
-            success: false,
-            message: "Unauthorized: Only a host or manager of this event's community can scan tickets.",
-            ticketId: dto.ticketId,
-            attendeeName: 'Unauthorized',
-            status: 'unauthorized',
-            checkedInAt: new Date().toISOString(),
-            verifiedBy: scannerUser.name || 'Unauthorized Scanner',
-          };
-        }
-      } catch (err) {
-        // Event/community fetch error will be caught in subsequent ticket lookup
-      }
+    if (!isAuthorized) {
+      return {
+        success: false,
+        message: "Unauthorized: Only a host or manager of this event's community can scan tickets.",
+        ticketId: dto.ticketId,
+        attendeeName: 'Unauthorized',
+        status: 'unauthorized',
+        checkedInAt: new Date().toISOString(),
+        verifiedBy: scannerUser.name || 'Unauthorized Scanner',
+      };
     }
 
     // 2. Ticket Lookup Gate
@@ -334,14 +446,32 @@ export class CheckInWaiverService {
       };
     }
 
-    // 6. Safety Waiver Gate (auto-signed upon pass issuance)
+    // 6. Safety Waiver Gate
     if (!ticket.waiverSigned) {
-      ticket.waiverSigned = true;
+      return {
+        success: false,
+        message: 'Entry denied: Mandatory safety waiver has not been signed for this ticket.',
+        ticketId: ticket.id,
+        attendeeName: ticket.userName,
+        status: 'invalid_ticket',
+        checkedInAt: new Date().toISOString(),
+        verifiedBy: dto.scannerStaffName || scannerUser.name || 'Gate Scanner',
+      };
     }
 
     // 7. Successful Atomic Check-in
     const checkedInAt = dto.offlineScannedAt || new Date().toISOString();
     await TicketService.markCheckedIn(ticket.id);
+    const verifiedBy = dto.scannerStaffName || scannerUser.name || 'Gate Scanner';
+    await this.recordCheckInAuditInPg({
+      ticketId: ticket.id,
+      eventId: ticket.eventId,
+      attendeeName: ticket.userName,
+      verifiedBy,
+      checkedInAt,
+      scannerUserId: scannerUser.id,
+      scannerRole: scannerUser.role,
+    });
 
     return {
       success: true,
@@ -350,14 +480,17 @@ export class CheckInWaiverService {
       attendeeName: ticket.userName,
       status: 'checked_in',
       checkedInAt,
-      verifiedBy: dto.scannerStaffName || scannerUser?.name || 'Gate Scanner',
+      verifiedBy,
     };
   }
 
   /**
    * Idempotently reconciles a batch of offline check-in scans.
    */
-  static async syncOfflineQueue(queueItems: OfflineSyncQueueItemDto[]): Promise<BatchSyncResult> {
+  static async syncOfflineQueue(
+    queueItems: OfflineSyncQueueItemDto[],
+    scannerUser?: UserRecord
+  ): Promise<BatchSyncResult> {
     let syncedCount = 0;
     let duplicateCount = 0;
     let failedCount = 0;
@@ -371,11 +504,28 @@ export class CheckInWaiverService {
 
       try {
         const ticket = await TicketService.getTicketById(item.ticketId);
+        if (scannerUser) {
+          const event = await EventService.getEventById(ticket.eventId);
+          const allowed = await EventService.isEventAuthorized(event, scannerUser);
+          if (!allowed) {
+            failedCount += 1;
+            continue;
+          }
+        }
 
         if (ticket.status === 'checked_in') {
           duplicateCount += 1;
         } else {
           await TicketService.markCheckedIn(item.ticketId);
+          await this.recordCheckInAuditInPg({
+            ticketId: ticket.id,
+            eventId: ticket.eventId,
+            attendeeName: ticket.userName,
+            verifiedBy: scannerUser?.name || 'Offline Gate Sync',
+            checkedInAt: item.timestamp || new Date().toISOString(),
+            scannerUserId: scannerUser?.id,
+            scannerRole: scannerUser?.role,
+          });
           syncedCount += 1;
         }
 
@@ -394,12 +544,28 @@ export class CheckInWaiverService {
   }
 
   /**
-   * Retrieves waiver audit statistics for an event.
+   * Retrieves waiver audit statistics for an event (memory + PG).
    */
   static async getEventWaiverStats(eventId: string): Promise<{ totalSigned: number; records: SignedWaiverAuditRecord[] }> {
+    if (DatabaseService.isConnected()) {
+      try {
+        const res = await DatabaseService.query(
+          'SELECT * FROM public.signed_waivers WHERE event_id = $1 ORDER BY signed_at DESC;',
+          [eventId]
+        );
+        const pgRecords = (res.rows || []).map((r: any) => this.mapWaiverRow(r));
+        for (const rec of pgRecords) {
+          this.signedWaivers.set(rec.id, rec);
+          if (rec.ticketId) this.signedWaivers.set(rec.ticketId, rec);
+        }
+        return { totalSigned: pgRecords.length, records: pgRecords };
+      } catch {}
+    }
     const list: SignedWaiverAuditRecord[] = [];
+    const seenIds = new Set<string>();
     for (const record of this.signedWaivers.values()) {
-      if (record.eventId === eventId) {
+      if (record.eventId === eventId && !seenIds.has(record.id)) {
+        seenIds.add(record.id);
         list.push(record);
       }
     }

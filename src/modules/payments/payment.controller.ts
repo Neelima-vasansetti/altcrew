@@ -20,36 +20,36 @@ const escapeHtml = (value: string): string =>
   })[character] || character);
 
 export class PaymentController {
+  private static computeCheckoutProof(orderId: string): string {
+    return crypto
+      .createHmac('sha256', ENV.JWT.ACCESS_SECRET)
+      .update(`checkout:${orderId}`)
+      .digest('hex');
+  }
+
+  private static verifyCheckoutProof(orderId: string, proof?: string): boolean {
+    if (!orderId || !proof || typeof proof !== 'string' || !/^[a-f\d]{64}$/i.test(proof)) {
+      return false;
+    }
+    const expected = Buffer.from(PaymentController.computeCheckoutProof(orderId), 'hex');
+    const provided = Buffer.from(proof, 'hex');
+    return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+  }
+
   static async createOrder(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      let user: UserRecord;
-      if (req.user) {
-        user = await AuthService.getUserProfile(req.user.sub, req.user);
-      } else if (req.body.userId) {
-        const profile = await AuthService.getUserProfile(String(req.body.userId));
-        user = {
-          ...profile,
-          name: req.body.userName || req.body.name || profile.name,
-          phone: req.body.userPhone || req.body.phone || undefined,
-          email: req.body.userEmail || req.body.email || profile.email,
-        };
-      } else {
-        const name = req.body.userName || req.body.name;
-        const phone = req.body.userPhone || req.body.phone;
-        const email = req.body.userEmail || req.body.email;
-        if (!name || (!phone && !email)) {
-          res.status(400).json({
-            success: false,
-            error: {
-              code: 'BUYER_DETAILS_REQUIRED',
-              message: 'Provide a userId or a name and email or phone number.',
-            },
-          });
-          return;
-        }
-        user = await AuthService.getOrCreateGuestUser(phone || email, name, email);
+      if (!req.user?.sub) {
+        res.status(401).json({
+          success: false,
+          error: {
+            code: 'UNAUTHORIZED',
+            message: 'Missing or malformed Authorization header. Expected Bearer token.',
+          },
+        });
+        return;
       }
 
+      const user = await AuthService.getUserProfile(req.user.sub, req.user);
       const order = await PaymentService.createOrder(req.body, user);
       res.status(200).json({ success: true, data: order });
     } catch (error) {
@@ -59,8 +59,39 @@ export class PaymentController {
 
   static async verifyPayment(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
+      const orderId = String(req.body.razorpay_order_id || req.body.orderId || '');
+      const hasValidCheckoutProof = PaymentController.verifyCheckoutProof(
+        orderId,
+        req.body.checkoutProof
+      );
+
+      if (!req.user?.sub && !hasValidCheckoutProof) {
+        res.status(401).json({
+          success: false,
+          error: {
+            code: 'UNAUTHORIZED',
+            message: 'Authentication is required to verify payment.',
+          },
+        });
+        return;
+      }
+
+      if (req.user?.sub && orderId) {
+        const booking = await PaymentService.getBookingByOrderId(orderId);
+        if (booking && booking.userId !== req.user.sub) {
+          res.status(403).json({
+            success: false,
+            error: {
+              code: 'FORBIDDEN',
+              message: 'You are not authorized to verify this payment order.',
+            },
+          });
+          return;
+        }
+      }
+
       const ticket = await PaymentService.verifyPayment({
-        orderId: req.body.razorpay_order_id || req.body.orderId,
+        orderId,
         paymentId: req.body.razorpay_payment_id || req.body.paymentId,
         signature: req.body.razorpay_signature || req.body.signature,
       });
@@ -164,6 +195,9 @@ export class PaymentController {
         return;
       }
 
+      const isTestMode =
+        PaymentService.isDevTestCheckoutAllowed() &&
+        booking.razorpayOrderId.startsWith('order_test_');
       const nonce = crypto.randomBytes(18).toString('base64');
       const checkoutData = JSON.stringify({
         key: ENV.RAZORPAY.KEY_ID,
@@ -174,6 +208,8 @@ export class PaymentController {
         userName: booking.userName,
         userPhone: booking.userPhone,
         userEmail: booking.userEmail,
+        testMode: isTestMode,
+        checkoutProof: PaymentController.computeCheckoutProof(booking.razorpayOrderId),
       }).replace(/</g, '\\u003c');
 
       res.setHeader(
@@ -206,11 +242,11 @@ export class PaymentController {
 </head>
 <body>
   <main>
-    <div class="badge">SECURE RAZORPAY CHECKOUT</div>
+    <div class="badge">${isTestMode ? 'TEST CHECKOUT MODE (RAZORPAY KEYS PENDING)' : 'SECURE RAZORPAY CHECKOUT'}</div>
     <h1>ALT CREW ATHLETICS</h1>
     <p>${title}</p>
     <div class="amount">₹${amount}</div>
-    <button id="payBtn" type="button">PAY ₹${amount} VIA RAZORPAY</button>
+    <button id="payBtn" type="button">${isTestMode ? `COMPLETE TEST PAYMENT ₹${amount}` : `PAY ₹${amount} VIA RAZORPAY`}</button>
     <p id="status" role="status" aria-live="polite"></p>
   </main>
   <script nonce="${nonce}">
@@ -225,7 +261,29 @@ export class PaymentController {
       button.textContent = 'RETRY PAYMENT';
     };
 
-    button.addEventListener('click', () => {
+    button.addEventListener('click', async () => {
+      if (CFG.testMode) {
+        button.disabled = true;
+        button.textContent = 'CONFIRMING TEST PAYMENT…';
+        status.className = '';
+        status.textContent = 'Issuing ticket and updating event count…';
+        try {
+          const response = await fetch('/api/v1/payments/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: CFG.orderId, checkoutProof: CFG.checkoutProof })
+          });
+          const result = await response.json();
+          if (!response.ok || !result.success || !result.data?.ticket?.id) {
+            throw new Error(result.error?.message || 'Test payment confirmation failed.');
+          }
+          window.location.assign('/api/v1/tickets/' + encodeURIComponent(result.data.ticket.id) + '/page');
+        } catch (error) {
+          showError(error.message || 'Could not confirm test payment.');
+        }
+        return;
+      }
+
       if (typeof window.Razorpay !== 'function') {
         showError('Razorpay checkout did not load. Check your internet connection and retry.');
         return;
@@ -251,7 +309,7 @@ export class PaymentController {
               const response = await fetch('/api/v1/payments/verify', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payment)
+                body: JSON.stringify({ ...payment, checkoutProof: CFG.checkoutProof })
               });
               const result = await response.json();
               if (!response.ok || !result.success || !result.data?.ticket?.id) {
@@ -283,7 +341,7 @@ export class PaymentController {
 
     window.addEventListener('DOMContentLoaded', () => {
       setTimeout(() => {
-        if (button && !button.disabled) {
+        if (button && !button.disabled && !CFG.testMode) {
           button.click();
         }
       }, 400);
@@ -301,41 +359,105 @@ export class PaymentController {
 
   private static hostBankCache = new Map<string, any>();
 
-  static async hostOnboarding(req: Request, res: Response, next: NextFunction): Promise<void> {
+  private static async saveHostPayoutToPg(cleanPhone: string, data: any): Promise<void> {
+    if (!DatabaseService.isConnected() || !cleanPhone) return;
+    try {
+      const e164 = cleanPhone.length === 10 ? `+91${cleanPhone}` : cleanPhone;
+      await DatabaseService.query(
+        `UPDATE profiles p
+         SET host_payout = $1::jsonb, updated_at = NOW()
+         FROM app_users u
+         WHERE p.id = u.id
+           AND (u.phone_e164 = $2 OR u.phone_e164 = $3 OR RIGHT(REGEXP_REPLACE(COALESCE(u.phone_e164, ''), '[^0-9]', '', 'g'), 10) = $4);`,
+        [JSON.stringify(data), e164, cleanPhone, cleanPhone.slice(-10)]
+      );
+    } catch (err: any) {
+      console.warn('[PAYMENT_PG] Failed saving host payout to PG:', err?.message);
+    }
+  }
+
+  private static async loadHostPayoutFromPg(cleanPhone: string): Promise<any | null> {
+    if (!DatabaseService.isConnected() || !cleanPhone) return null;
+    try {
+      const res = await DatabaseService.query(
+        `SELECT p.host_payout
+         FROM profiles p
+         JOIN app_users u ON p.id = u.id
+         WHERE p.host_payout IS NOT NULL
+           AND RIGHT(REGEXP_REPLACE(COALESCE(u.phone_e164, ''), '[^0-9]', '', 'g'), 10) = $1
+         LIMIT 1;`,
+        [cleanPhone.slice(-10)]
+      );
+      return res.rows[0]?.host_payout || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static assertHostPhoneAccess(req: AuthenticatedRequest, targetPhone10: string): void {
+    const callerPhone10 =
+      req.user?.contactType === 'phone'
+        ? String(req.user.contact || '').replace(/\D/g, '').slice(-10)
+        : '';
+    if (callerPhone10 && targetPhone10 && callerPhone10 !== targetPhone10) {
+      throw {
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'You are not authorized to view or modify another host payout account.',
+      };
+    }
+  }
+
+  static async hostOnboarding(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { hostPhone, pan, accountNumber, ifsc, accountHolderName, bankName, simulateMismatch } = req.body;
-      const cleanPhone = (hostPhone || '9515233587').replace(/\D/g, '').slice(-10);
+      const cleanPhone = String(hostPhone || '').replace(/\D/g, '').slice(-10);
+      if (!cleanPhone) {
+        res.status(400).json({ success: false, message: 'Host phone is required' });
+        return;
+      }
+      PaymentController.assertHostPhoneAccess(req, cleanPhone);
+      const maskedAccount = accountNumber ? `••••••••${String(accountNumber).slice(-4)}` : '';
       const data = {
         hostPhone: cleanPhone,
-        pan: pan || 'ABCDE1234F',
-        accountNumber: accountNumber || '987654321098',
-        ifsc: ifsc || 'HDFC0001234',
-        accountHolderName: accountHolderName || 'Host Captain',
-        bankName: bankName || 'HDFC Bank',
+        pan: pan || '',
+        accountNumber: maskedAccount,
+        ifsc: ifsc || '',
+        accountHolderName: accountHolderName || '',
+        bankName: bankName || '',
         status: simulateMismatch === true ? 'mismatch' : 'verified',
         verifiedAt: new Date().toISOString(),
         razorpayAccountId: `acc_rzp_${cleanPhone}`,
       };
       PaymentController.hostBankCache.set(cleanPhone, data);
+      await PaymentController.saveHostPayoutToPg(cleanPhone, data);
       res.status(200).json({ success: true, data });
     } catch (error) {
       next(error);
     }
   }
 
-  static async getHostPaymentStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async getHostPaymentStatus(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      const cleanPhone = (req.params.hostPhone || '9515233587').replace(/\D/g, '').slice(-10);
-      const data = PaymentController.hostBankCache.get(cleanPhone) || {
+      const cleanPhone = String(req.params.hostPhone || '').replace(/\D/g, '').slice(-10);
+      PaymentController.assertHostPhoneAccess(req, cleanPhone);
+      let cached = cleanPhone ? PaymentController.hostBankCache.get(cleanPhone) : null;
+      if (!cached && cleanPhone) {
+        cached = await PaymentController.loadHostPayoutFromPg(cleanPhone);
+        if (cached) {
+          PaymentController.hostBankCache.set(cleanPhone, cached);
+        }
+      }
+      const data = cached || {
         hostPhone: cleanPhone,
-        status: cleanPhone === '9515233587' ? 'verified' : 'not_setup',
-        pan: 'ABCDE1234F',
-        accountNumber: '••••••••1098',
-        ifsc: 'HDFC0001234',
-        accountHolderName: 'Host Captain',
-        bankName: 'HDFC Bank',
-        razorpayAccountId: `acc_rzp_${cleanPhone}`,
-        verifiedAt: new Date().toISOString(),
+        status: 'not_setup',
+        pan: '',
+        accountNumber: '',
+        ifsc: '',
+        accountHolderName: '',
+        bankName: '',
+        razorpayAccountId: '',
+        verifiedAt: null,
       };
       res.status(200).json({ success: true, data });
     } catch (error) {
@@ -343,21 +465,31 @@ export class PaymentController {
     }
   }
 
-  static async updateHostPaymentStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async updateHostPaymentStatus(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { hostPhone, status } = req.body;
-      const cleanPhone = (hostPhone || '9515233587').replace(/\D/g, '').slice(-10);
-      const data = PaymentController.hostBankCache.get(cleanPhone) || {
+      const cleanPhone = String(hostPhone || '').replace(/\D/g, '').slice(-10);
+      if (!cleanPhone) {
+        res.status(400).json({ success: false, message: 'Host phone is required' });
+        return;
+      }
+      PaymentController.assertHostPhoneAccess(req, cleanPhone);
+      let existing = PaymentController.hostBankCache.get(cleanPhone);
+      if (!existing) {
+        existing = await PaymentController.loadHostPayoutFromPg(cleanPhone);
+      }
+      const data = existing || {
         hostPhone: cleanPhone,
-        pan: 'ABCDE1234F',
-        accountNumber: '••••••••1098',
-        ifsc: 'HDFC0001234',
-        accountHolderName: 'Host Captain',
-        bankName: 'HDFC Bank',
+        pan: '',
+        accountNumber: '',
+        ifsc: '',
+        accountHolderName: '',
+        bankName: '',
       };
-      data.status = status || 'verified';
+      data.status = status || 'not_setup';
       data.updatedAt = new Date().toISOString();
       PaymentController.hostBankCache.set(cleanPhone, data);
+      await PaymentController.saveHostPayoutToPg(cleanPhone, data);
       res.status(200).json({ success: true, data });
     } catch (error) {
       next(error);

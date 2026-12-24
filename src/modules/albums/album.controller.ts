@@ -66,7 +66,7 @@ export class AlbumController {
 
   /**
    * DELETE /api/v1/albums/:eventId/photos/:photoId
-   * Delete uploaded photo (Uploader or Organiser)
+   * Delete uploaded photo (Uploader or Event Host)
    */
   static async deletePhoto(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
@@ -77,6 +77,40 @@ export class AlbumController {
         success: true,
         data: { message: 'Photo deleted successfully.' },
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getRemovalRequests(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { eventId } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const requests = await AlbumService.getRemovalRequests(eventId, user);
+      res.status(200).json({ success: true, data: { requests } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async createRemovalRequest(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { eventId, photoId } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const request = await AlbumService.createRemovalRequest(eventId, photoId, user, req.body || {});
+      res.status(201).json({ success: true, data: { request } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async resolveRemovalRequest(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { eventId, requestId } = req.params;
+      const action = req.body?.action === 'remove' ? 'remove' : 'keep';
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      await AlbumService.resolveRemovalRequest(eventId, requestId, action, user);
+      res.status(200).json({ success: true, data: { resolved: true, action } });
     } catch (error) {
       next(error);
     }

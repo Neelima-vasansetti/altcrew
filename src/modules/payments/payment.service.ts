@@ -13,13 +13,21 @@ export class PaymentService {
   private static razorpayInstance: any = null;
   private static readonly confirmationLocks = new Map<string, Promise<TicketRecord>>();
 
+  static isConfigured(): boolean {
+    return Boolean(
+      ENV.RAZORPAY.KEY_ID &&
+      ENV.RAZORPAY.KEY_SECRET &&
+      !ENV.RAZORPAY.KEY_ID.includes('your_key_id') &&
+      !ENV.RAZORPAY.KEY_SECRET.includes('your_key_secret')
+    );
+  }
+
+  static isDevTestCheckoutAllowed(): boolean {
+    return ENV.NODE_ENV === 'development' && !this.isConfigured();
+  }
+
   private static getClient(): any {
-    if (
-      !ENV.RAZORPAY.KEY_ID ||
-      !ENV.RAZORPAY.KEY_SECRET ||
-      ENV.RAZORPAY.KEY_ID.includes('your_key_id') ||
-      ENV.RAZORPAY.KEY_SECRET.includes('your_key_secret')
-    ) {
+    if (!this.isConfigured()) {
       throw {
         statusCode: 503,
         code: 'RAZORPAY_NOT_CONFIGURED',
@@ -49,45 +57,70 @@ export class PaymentService {
     try {
       event = await EventService.getEventById(dto.eventId);
     } catch {
-      if (DatabaseService.isConnected()) {
-        try {
-          const pgRow = await DatabaseService.query('SELECT * FROM public.app_events WHERE id = $1 LIMIT 1', [dto.eventId]);
-          if (pgRow.rows[0]) event = pgRow.rows[0];
-        } catch {}
-      }
-      if (!event) {
-        event = {
-          id: dto.eventId,
-          title: (dto as any).eventTitle || 'Alt Crew Athletics Event',
-          date: new Date().toISOString().split('T')[0],
-          dateDisplay: 'Upcoming Run',
-          ticketTypes: [
-            {
-              id: dto.ticketTypeId || 'general',
-              name: 'GENERAL ENTRY PASS',
-              price: (dto as any).amount ? Number((dto as any).amount) / 100 : 99,
-              totalQuantity: 100,
-              availableQuantity: 100,
-            },
-          ],
-        };
-      }
+      throw {
+        statusCode: 404,
+        code: 'EVENT_NOT_FOUND',
+        message: `Event '${dto.eventId}' was not found.`,
+      };
     }
+
+    const userPreviousSeats = TicketService.getActiveTicketCountForUserEvent(user.id, event.id);
 
     const tier =
       event.ticketTypes?.find((ticketType: any) => ticketType.id === dto.ticketTypeId) ||
-      event.ticketTypes?.find((t: any) => (t.name || '').toLowerCase().includes((dto.ticketTypeId || '').toLowerCase())) ||
-      event.ticketTypes?.[0] || {
-        id: dto.ticketTypeId || 'general',
-        name: 'GENERAL ENTRY PASS',
-        price: (dto as any).amount ? Number((dto as any).amount) / 100 : 99,
-        availableQuantity: 100,
-      };
+      event.ticketTypes?.find(
+        (t: any) => (t.name || '').toLowerCase() === (dto.ticketTypeId || '').toLowerCase()
+      ) ||
+      event.ticketTypes?.[0] ||
+      (Number((event as any).eventPrice) > 0
+        ? {
+            id: dto.ticketTypeId || 'general',
+            name: 'GENERAL ENTRY PASS',
+            price: Number((event as any).eventPrice),
+            availableQuantity: Number(event.capacity) || 50,
+          }
+        : null);
 
-    const seats = Number(dto.seats ?? 1);
-    const amountPaise = (dto as any).amount
-      ? Math.round(Number((dto as any).amount))
-      : Math.round(Number(tier.price) * seats * 100);
+    if (!tier) {
+      throw {
+        statusCode: 404,
+        code: 'TIER_NOT_FOUND',
+        message: `Ticket tier '${dto.ticketTypeId}' does not exist for this event.`,
+      };
+    }
+
+    const rawSeats = Number(dto.seats ?? 1);
+    if (!Number.isInteger(rawSeats) || rawSeats < 1) {
+      throw {
+        statusCode: 400,
+        code: 'INVALID_SEATS',
+        message: 'Seat count must be a positive integer.',
+      };
+    }
+    const seats = rawSeats;
+
+    const committedSeats = Math.max(event.attendeeCount || 0, userPreviousSeats);
+    if (event.capacity && committedSeats + seats > event.capacity) {
+      const remaining = Math.max(0, event.capacity - committedSeats);
+      throw {
+        statusCode: 400,
+        code: 'INSUFFICIENT_CAPACITY',
+        message: `Only ${remaining} spot(s) remaining for this event.`,
+      };
+    }
+
+    if (tier.availableQuantity !== undefined && Number(tier.availableQuantity) < seats) {
+      throw {
+        statusCode: 400,
+        code: 'TIER_EXHAUSTED',
+        message: `The '${tier.name}' pass does not have enough spots remaining.`,
+      };
+    }
+
+    // Authoritative server-side total in paise (never trust client-submitted amount)
+    const unitPrice = Number(tier.price);
+    const bulkResult = EventService.computeBulkDiscountTotal(unitPrice, seats, event.bulkDiscounts);
+    const amountPaise = Math.round(bulkResult.finalTotal * 100);
 
     if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
       throw {
@@ -100,20 +133,33 @@ export class PaymentService {
     const bookingId = `booking_${crypto.randomUUID().replace(/-/g, '')}`;
     const receipt = bookingId;
     const currency = 'INR';
-    const razorpay = this.getClient();
+    const isTestMode = this.isDevTestCheckoutAllowed();
 
     try {
-      const order = await razorpay.orders.create({
-        amount: amountPaise,
-        currency,
-        receipt,
-        notes: {
-          bookingId,
-          eventId: event.id,
-          ticketTypeId: tier.id,
-          userId: user.id,
-        },
-      });
+      let orderId: string;
+      let orderAmount = amountPaise;
+      let orderCurrency = currency;
+      let keyId = ENV.RAZORPAY.KEY_ID;
+
+      if (isTestMode) {
+        orderId = `order_test_${crypto.randomBytes(8).toString('hex')}`;
+        keyId = 'rzp_test_dev_mode';
+      } else {
+        const order = await this.getClient().orders.create({
+          amount: amountPaise,
+          currency,
+          receipt,
+          notes: {
+            bookingId,
+            eventId: event.id,
+            ticketTypeId: tier.id,
+            userId: user.id,
+          },
+        });
+        orderId = order.id;
+        orderAmount = order.amount;
+        orderCurrency = order.currency;
+      }
 
       const now = new Date().toISOString();
       const booking: PaymentBookingRecord = {
@@ -121,7 +167,7 @@ export class PaymentService {
         eventId: event.id,
         eventTitle: event.title,
         eventDate: event.date,
-        eventDateDisplay: event.dateDisplay,
+        eventDateDisplay: event.dateDisplay || event.date || 'Upcoming Run',
         ticketTypeId: tier.id,
         ticketTypeName: tier.name,
         userId: user.id,
@@ -138,7 +184,8 @@ export class PaymentService {
         signatureSvg: dto.signatureSvg,
         waiverFingerprint: dto.waiverFingerprint,
         waiverVersion: dto.waiverVersion,
-        razorpayOrderId: order.id,
+        questionnaireAnswers: Array.isArray(dto.questionnaireAnswers) ? dto.questionnaireAnswers : [],
+        razorpayOrderId: orderId,
         status: 'PENDING',
         createdAt: now,
         updatedAt: now,
@@ -146,12 +193,13 @@ export class PaymentService {
       await PaymentBookingService.create(booking);
 
       return {
-        orderId: order.id,
-        amount: order.amount,
+        orderId,
+        amount: orderAmount,
         amountInRupees: amountPaise / 100,
-        currency: order.currency,
-        keyId: ENV.RAZORPAY.KEY_ID,
+        currency: orderCurrency,
+        keyId,
         receipt,
+        ...(isTestMode ? { testMode: true } : {}),
       };
     } catch (err: any) {
       console.error('[RAZORPAY] Failed to create order or save booking:', err);
@@ -169,6 +217,19 @@ export class PaymentService {
   }
 
   static async verifyPayment(dto: VerifyPaymentDto): Promise<TicketRecord> {
+    if (this.isDevTestCheckoutAllowed() && dto.orderId?.startsWith('order_test_')) {
+      const booking = await PaymentBookingService.getByOrderId(dto.orderId);
+      if (!booking) {
+        throw {
+          statusCode: 404,
+          code: 'BOOKING_NOT_FOUND',
+          message: 'No booking is associated with this test order.',
+        };
+      }
+      const paymentId = dto.paymentId || `pay_test_${crypto.randomBytes(6).toString('hex')}`;
+      return this.issueTicket(booking, paymentId, dto.signature || 'dev_test_signature');
+    }
+
     if (!dto.orderId || !dto.paymentId || !dto.signature || !/^[a-f\d]{64}$/i.test(dto.signature)) {
       throw {
         statusCode: 400,
@@ -320,6 +381,7 @@ export class PaymentService {
         paymentStatus: 'paid',
         price: booking.amount,
         seats: booking.seats,
+        questionnaireAnswers: booking.questionnaireAnswers,
       },
       user
     );

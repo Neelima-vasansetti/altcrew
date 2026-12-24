@@ -20,6 +20,7 @@ export interface AlbumPhotoRecord {
   uploaderName: string;
   uri: string;
   timestamp: string;
+  expiresAt?: string; // ISO timestamp 24h after individual photo upload time
   uploadStatus: 'uploading' | 'completed' | 'failed';
   error?: string;
   faceCount?: number;
@@ -58,4 +59,18 @@ export interface FlashAlbumMetadata {
   expiresAt: string; // ISO timestamp 24h after event
   totalPhotos: number;
 }
+
+export interface PhotoRemovalRequestRecord {
+  id: string;
+  eventId: string;
+  photoId: string;
+  photoUri: string;
+  reason: string;
+  note?: string;
+  addedBy: string;
+  addedAtLabel: string;
+  status: 'pending' | 'removed' | 'kept';
+  createdAt: string;
+}
+
 

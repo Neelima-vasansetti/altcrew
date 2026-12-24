@@ -2,8 +2,8 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import path from 'path';
 
-dotenv.config({ path: path.resolve(__dirname, '../../.env'), override: true });
-dotenv.config({ override: true });
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+dotenv.config();
 
 function sanitizeDatabaseUrl(rawUrl?: string): string {
   let url = rawUrl?.trim() || 'postgresql://postgres:12345@localhost:5432/postgres';
@@ -108,7 +108,7 @@ export const ENV = {
     CONNECTION_TIMEOUT_MS: parseInt(process.env.DB_CONNECTION_TIMEOUT_MS || '5000', 10),
   },
   WHATSAPP: {
-    OFFICIAL_NUMBER: process.env.OFFICIAL_WHATSAPP_NUMBER || '+919515233587',
+    OFFICIAL_NUMBER: process.env.OFFICIAL_WHATSAPP_NUMBER || '',
   },
   RAZORPAY: {
     KEY_ID: process.env.RAZORPAY_KEY_ID || '',

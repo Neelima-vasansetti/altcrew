@@ -4,17 +4,17 @@ import { AuthenticatedRequest } from '../../middlewares/auth.middleware';
 import { AuthService } from '../auth/auth.service';
 
 export class ShoeController {
+  private static async getAuthenticatedUser(req: AuthenticatedRequest) {
+    return await AuthService.getUserProfile(req.user!.sub, req.user);
+  }
+
   /**
    * GET /api/v1/shoes
    * Athlete Shoe Locker & Odometers (Page 16)
    */
   static async getShoes(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      let userId = req.user?.sub;
-      if (!userId) {
-        const guest = await AuthService.getOrCreateGuestUser();
-        userId = guest.id;
-      }
+      const userId = req.user!.sub;
       const shoes = await ShoeService.getUserShoes(userId);
       res.status(200).json({
         success: true,
@@ -31,10 +31,7 @@ export class ShoeController {
    */
   static async addShoe(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      let user = req.user ? await AuthService.getUserProfile(req.user.sub, req.user) : null;
-      if (!user) {
-        user = await AuthService.getOrCreateGuestUser();
-      }
+      const user = await ShoeController.getAuthenticatedUser(req);
       const shoe = await ShoeService.addShoe(req.body, user);
       res.status(201).json({
         success: true,
@@ -52,10 +49,7 @@ export class ShoeController {
   static async setCurrentShoe(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      let user = req.user ? await AuthService.getUserProfile(req.user.sub, req.user) : null;
-      if (!user) {
-        user = await AuthService.getOrCreateGuestUser();
-      }
+      const user = await ShoeController.getAuthenticatedUser(req);
       await ShoeService.setCurrentShoe(id, user);
       res.status(200).json({
         success: true,
@@ -73,10 +67,7 @@ export class ShoeController {
   static async logRun(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      let user = req.user ? await AuthService.getUserProfile(req.user.sub, req.user) : null;
-      if (!user) {
-        user = await AuthService.getOrCreateGuestUser();
-      }
+      const user = await ShoeController.getAuthenticatedUser(req);
       const updatedShoe = await ShoeService.logRun(id, req.body, user);
       res.status(200).json({
         success: true,
@@ -94,15 +85,47 @@ export class ShoeController {
   static async deleteShoe(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      let user = req.user ? await AuthService.getUserProfile(req.user.sub, req.user) : null;
-      if (!user) {
-        user = await AuthService.getOrCreateGuestUser();
-      }
+      const user = await ShoeController.getAuthenticatedUser(req);
       await ShoeService.deleteShoe(id, user);
       res.status(200).json({
         success: true,
         data: { message: 'Shoe removed from locker.' },
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async setReminder(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await ShoeController.getAuthenticatedUser(req);
+      const remindAtKm = Number(req.body?.remindAtKm ?? req.body?.km ?? 600);
+      const shoe = await ShoeService.setReminder(id, remindAtKm, user);
+      res.status(200).json({ success: true, data: { shoe } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async updateShoe(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await ShoeController.getAuthenticatedUser(req);
+      const shoe = await ShoeService.updateShoe(id, req.body || {}, user);
+      res.status(200).json({ success: true, data: { shoe } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async updatePhoto(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await ShoeController.getAuthenticatedUser(req);
+      const photoUrl = typeof req.body?.photoUrl === 'string' ? req.body.photoUrl : '';
+      const shoe = await ShoeService.updatePhoto(id, photoUrl, user);
+      res.status(200).json({ success: true, data: { shoe } });
     } catch (error) {
       next(error);
     }

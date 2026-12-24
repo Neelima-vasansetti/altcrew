@@ -41,10 +41,10 @@ router.post(
   EventController.postChatMessage
 );
 
-// Create new event (Supports authenticated and guest organisers)
+// Create new event (Authenticated organisers / hosts)
 router.post(
   '/',
-  optionalAuth,
+  requireAuth,
   EventValidator.validateCreateEvent,
   EventController.createEvent
 );
@@ -52,15 +52,57 @@ router.post(
 // Update event details, date, time, location, pricing, capacity, or status
 router.patch(
   '/:id',
-  optionalAuth,
+  requireAuth,
+  requireRole('organiser'),
   EventController.updateEvent
 );
 
 // Cancel event
 router.post(
   '/:id/cancel',
-  optionalAuth,
+  requireAuth,
+  requireRole('organiser'),
   EventController.cancelEvent
+);
+
+// Waitlist endpoints for sold-out events
+router.get(
+  '/:id/waitlist',
+  optionalAuth,
+  EventController.getWaitlistStatus
+);
+
+router.post(
+  '/:id/waitlist',
+  requireAuth,
+  EventController.joinWaitlist
+);
+
+router.delete(
+  '/:id/waitlist',
+  requireAuth,
+  EventController.leaveWaitlist
+);
+
+// Private post-event athlete feedback
+router.post(
+  '/:id/feedback',
+  requireAuth,
+  EventController.submitFeedback
+);
+
+router.get(
+  '/:id/feedback',
+  optionalAuth,
+  EventController.getEventFeedback
+);
+
+// Delete event
+router.delete(
+  '/:id',
+  requireAuth,
+  requireRole('organiser'),
+  EventController.deleteEvent
 );
 
 export const eventRoutes = router;

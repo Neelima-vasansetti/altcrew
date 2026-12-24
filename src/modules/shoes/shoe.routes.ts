@@ -1,14 +1,19 @@
 import { Router } from 'express';
 import { ShoeController } from './shoe.controller';
 import { ShoeValidator } from './shoe.validator';
-import { requireAuth, optionalAuth } from '../../middlewares/auth.middleware';
+import { requireAuth } from '../../middlewares/auth.middleware';
 
 const router = Router();
 
-router.get('/', optionalAuth, ShoeController.getShoes);
-router.post('/', optionalAuth, ShoeValidator.validateAddShoe, ShoeController.addShoe);
-router.put('/:id/current', optionalAuth, ShoeController.setCurrentShoe);
-router.post('/:id/runs', optionalAuth, ShoeValidator.validateLogRun, ShoeController.logRun);
-router.delete('/:id', optionalAuth, ShoeController.deleteShoe);
+router.use(requireAuth);
+
+router.get('/', ShoeController.getShoes);
+router.post('/', ShoeValidator.validateAddShoe, ShoeController.addShoe);
+router.put('/:id/current', ShoeController.setCurrentShoe);
+router.patch('/:id', ShoeController.updateShoe);
+router.patch('/:id/reminder', ShoeController.setReminder);
+router.patch('/:id/photo', ShoeController.updatePhoto);
+router.post('/:id/runs', ShoeValidator.validateLogRun, ShoeController.logRun);
+router.delete('/:id', ShoeController.deleteShoe);
 
 export const shoeRoutes = router;

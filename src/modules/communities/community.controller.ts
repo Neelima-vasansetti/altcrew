@@ -7,9 +7,9 @@ export class CommunityController {
   /**
    * GET /api/v1/communities
    */
-  static async getCommunities(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async getCommunities(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      const list = await CommunityService.getCommunities();
+      const list = await CommunityService.getCommunities(req.user?.sub);
       res.status(200).json({
         success: true,
         data: { communities: list },
@@ -22,10 +22,10 @@ export class CommunityController {
   /**
    * GET /api/v1/communities/:id
    */
-  static async getCommunityById(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async getCommunityById(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      const comm = await CommunityService.getCommunityById(id);
+      const comm = await CommunityService.getCommunityById(id, req.user?.sub);
       res.status(200).json({
         success: true,
         data: { community: comm },
@@ -40,18 +40,62 @@ export class CommunityController {
    */
   static async createCommunity(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      let user;
-      if (req.user?.sub) {
-        user = await AuthService.getUserProfile(req.user.sub, req.user);
-      } else {
-        const phone = req.body.hostPhone || req.body.phone || req.body.contact;
-        const name = req.body.hostName || req.body.name || req.body.creatorName || 'Host Captain';
-        user = await AuthService.getOrCreateGuestUser(phone, name);
-      }
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
       const comm = await CommunityService.createCommunity(req.body, user);
       res.status(201).json({
         success: true,
         data: { community: { ...comm, isHost: true, isJoined: true } },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * PATCH /api/v1/communities/:id
+   */
+  static async updateCommunity(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const comm = await CommunityService.updateCommunity(id, req.body, user);
+      res.status(200).json({
+        success: true,
+        data: { community: { ...comm, isHost: true } },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * DELETE /api/v1/communities/:id
+   */
+  static async deleteCommunity(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      await CommunityService.deleteCommunity(id, user);
+      res.status(200).json({
+        success: true,
+        data: { message: `Community '${id}' deleted.` },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /api/v1/communities/:id/memberships
+   */
+  static async upsertMembershipTier(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const tier = await CommunityService.upsertMembershipTier(id, req.body, user);
+      res.status(201).json({
+        success: true,
+        data: { tier },
       });
     } catch (error) {
       next(error);
@@ -64,14 +108,7 @@ export class CommunityController {
   static async toggleJoin(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      let user;
-      if (req.user?.sub) {
-        user = await AuthService.getUserProfile(req.user.sub, req.user);
-      } else {
-        const phone = req.body?.phone || req.headers['x-guest-phone'] as string;
-        const name = req.body?.name || req.headers['x-guest-name'] as string || 'Community Athlete';
-        user = await AuthService.getOrCreateGuestUser(phone, name);
-      }
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
       const result = await CommunityService.toggleJoin(id, user);
       res.status(200).json({
         success: true,
@@ -128,6 +165,48 @@ export class CommunityController {
         success: true,
         data: { announcement: ann },
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getMyMembership(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const result = await CommunityService.getMyMembership(id, req.user!.sub);
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async subscribeMembership(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const subscription = await CommunityService.subscribeMembership(id, user, req.body?.paymentMethod);
+      res.status(201).json({ success: true, data: { subscription } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async cancelMembership(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      await CommunityService.cancelMembership(id, req.user!.sub, req.body?.reason);
+      res.status(200).json({ success: true, data: { cancelled: true } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getMembershipMembers(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const data = await CommunityService.getMembershipMembers(id, user);
+      res.status(200).json({ success: true, data });
     } catch (error) {
       next(error);
     }

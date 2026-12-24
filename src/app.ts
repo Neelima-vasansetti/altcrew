@@ -13,13 +13,19 @@ import { shoeRoutes } from './modules/shoes/shoe.routes';
 import { communityRoutes } from './modules/communities/community.routes';
 import { notificationRoutes } from './modules/notifications/notification.routes';
 import { paymentRoutes } from './modules/payments/payment.routes';
+import { MediaStorageService } from './modules/albums/media-storage.service';
+import { DatabaseService } from './database/db.service';
 
 const app: Application = express();
 
 /**
  * 1. Security Headers Layer (Helmet)
  */
-app.use(helmet());
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  })
+);
 
 /**
  * 2. Cross-Origin Resource Sharing (CORS) Layer
@@ -44,7 +50,12 @@ app.use(
       ) {
         return callback(null, true);
       }
-      return callback(new Error('Blocked by CORS policy'));
+      return callback(
+        Object.assign(new Error('Blocked by CORS policy'), {
+          statusCode: 403,
+          code: 'CORS_BLOCKED',
+        })
+      );
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
@@ -58,13 +69,31 @@ app.use('/api/v1/payments/webhook', express.raw({ type: 'application/json' }));
 /**
  * 3. Request Body Parsing & Payload Limiting (Supports High-Res Photo Ingestion)
  */
-app.use(express.json({ limit: '25mb' }));
-app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+app.use(express.json({ limit: '100mb' }));
+app.use(express.urlencoded({ extended: true, limit: '100mb' }));
 
 /**
- * Static Media Serving Layer (/uploads)
+ * Static Media Serving Layer (/uploads) + MinIO S3 proxy for /uploads/photos/:filename
  */
-app.use('/uploads', express.static(ENV.STORAGE.UPLOAD_DIR));
+app.get('/uploads/photos/:filename', async (req: Request, res: Response, next) => {
+  try {
+    const file = await MediaStorageService.readStoredPhoto(req.params.filename);
+    if (file) {
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.status(200).send(file.body);
+      return;
+    }
+  } catch {}
+  next();
+});
+app.use(
+  '/uploads',
+  express.static(ENV.STORAGE.UPLOAD_DIR, {
+    maxAge: 31536000 * 1000,
+    immutable: true,
+  })
+);
 
 app.set('trust proxy', 1);
 
@@ -77,6 +106,14 @@ app.get('/api/health', (req: Request, res: Response) => {
   res.status(200).json({
     status: 'ok',
     service: 'altcrew-backend',
+    database: DatabaseService.isConnected() ? 'connected' : 'disconnected',
+    storageDriver: ENV.STORAGE.DRIVER,
+    razorpayConfigured: Boolean(
+      ENV.RAZORPAY.KEY_ID &&
+      ENV.RAZORPAY.KEY_SECRET &&
+      !ENV.RAZORPAY.KEY_ID.includes('your_key_id') &&
+      !ENV.RAZORPAY.KEY_SECRET.includes('your_key_secret')
+    ),
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
   });

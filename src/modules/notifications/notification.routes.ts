@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import { NotificationController } from './notification.controller';
-import { optionalAuth } from '../../middlewares/auth.middleware';
+import { requireAuth } from '../../middlewares/auth.middleware';
 
 const router = Router();
-router.use(optionalAuth);
+router.use(requireAuth);
 
 router.get('/', NotificationController.getNotifications);
 router.post('/', NotificationController.createNotification);

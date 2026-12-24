@@ -6,6 +6,7 @@ import {
   AssignPacePalDto,
   BookTicketDto,
   PacePalRecord,
+  TicketGuestSeatRecord,
   TicketRecord,
 } from './ticket.types';
 import { WhatsAppBackendService } from './whatsapp.service';
@@ -21,6 +22,28 @@ export class TicketService {
   private static tickets = new Map<string, TicketRecord>();
   private static pacePals = new Map<string, PacePalRecord[]>(); // eventId -> pace groups
   private static checkInLocks = new Map<string, Promise<TicketRecord>>();
+  private static bookingLocks = new Map<string, Promise<void>>();
+
+  /**
+   * Serializes booking mutations per event so concurrent requests cannot race past capacity checks.
+   */
+  private static withEventBookingLock<T>(eventId: string, fn: () => Promise<T>): Promise<T> {
+    const key = eventId || '__default__';
+    const prev = this.bookingLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    this.bookingLocks.set(key, chained);
+
+    return prev.then(fn).finally(() => {
+      release();
+      if (this.bookingLocks.get(key) === chained) {
+        this.bookingLocks.delete(key);
+      }
+    });
+  }
 
   static {
     this.seedDefaultPacePals();
@@ -48,6 +71,35 @@ export class TicketService {
       }
     }
     return undefined;
+  }
+
+  static getActiveTicketForUserEvent(userId: string, eventId: string): TicketRecord | undefined {
+    if (!userId || !eventId) return undefined;
+    for (const ticket of this.tickets.values()) {
+      if (ticket.userId !== userId || ticket.eventId !== eventId) continue;
+      if (ticket.status === 'cancelled' || ticket.status === 'past') continue;
+      if (isTicketExpired(ticket)) {
+        ticket.status = 'past';
+        continue;
+      }
+      return ticket;
+    }
+    return undefined;
+  }
+
+  static getActiveTicketCountForUserEvent(userId: string, eventId: string): number {
+    if (!userId || !eventId) return 0;
+    let totalSeats = 0;
+    for (const ticket of this.tickets.values()) {
+      if (ticket.userId !== userId || ticket.eventId !== eventId) continue;
+      if (ticket.status === 'cancelled' || ticket.status === 'past') continue;
+      if (isTicketExpired(ticket)) {
+        ticket.status = 'past';
+        continue;
+      }
+      totalSeats += Math.max(1, Number(ticket.seats) || 1);
+    }
+    return totalSeats;
   }
 
   static cacheTicket(ticket: TicketRecord): void {
@@ -80,11 +132,17 @@ export class TicketService {
    * Enforces capacity boundaries, constructs safe individual non-confidential QR code,
    * and sets expiration based on event date and time.
    */
-  static async bookTicket(dto: BookTicketDto, user: UserRecord): Promise<TicketRecord> {
+  static async bookTicket(
+    dto: BookTicketDto,
+    user: UserRecord,
+    options?: { requirePaymentForPaid?: boolean }
+  ): Promise<TicketRecord> {
+    return await this.withEventBookingLock(dto.eventId, async () => {
     if (dto.orderId) {
       const existingTicket = this.getTicketByOrderId(dto.orderId);
       if (existingTicket) return existingTicket;
     }
+    const userPreviousSeats = this.getActiveTicketCountForUserEvent(user.id, dto.eventId);
     let event: any;
     try {
       event = await EventService.getEventById(dto.eventId);
@@ -96,22 +154,10 @@ export class TicketService {
         } catch {}
       }
       if (!event) {
-        event = {
-          id: dto.eventId,
-          title: (dto as any).eventTitle || 'Alt Crew Athletics Event',
-          date: new Date().toISOString().split('T')[0],
-          dateDisplay: 'Upcoming Run',
-          capacity: 500,
-          attendeeCount: 0,
-          ticketTypes: [
-            {
-              id: dto.ticketTypeId || 'general',
-              name: 'GENERAL ENTRY PASS',
-              price: (dto as any).price || 99,
-              totalQuantity: 100,
-              availableQuantity: 100,
-            },
-          ],
+        throw {
+          statusCode: 404,
+          code: 'EVENT_NOT_FOUND',
+          message: `Event '${dto.eventId}' was not found.`,
         };
       }
     }
@@ -145,12 +191,7 @@ export class TicketService {
     const tier =
       event.ticketTypes?.find((t: any) => t.id === dto.ticketTypeId) ||
       event.ticketTypes?.find((t: any) => (t.name || '').toLowerCase() === (dto.ticketTypeId || '').toLowerCase()) ||
-      event.ticketTypes?.[0] || {
-        id: dto.ticketTypeId || 'general',
-        name: 'GENERAL ENTRY PASS',
-        price: (dto as any).price || 99,
-        availableQuantity: 100,
-      };
+      event.ticketTypes?.[0];
     if (!tier) {
       throw {
         statusCode: 404,
@@ -159,17 +200,52 @@ export class TicketService {
       };
     }
 
-    if (tier.availableQuantity <= 0) {
+    // 2. Compute ticket pricing & verify remaining capacity/inventory before persistence
+    const MAX_SEATS_PER_USER = 10;
+    const seats = Math.max(1, Number(dto.seats) || 1);
+    if (userPreviousSeats + seats > MAX_SEATS_PER_USER) {
+      const allowedRemaining = Math.max(0, MAX_SEATS_PER_USER - userPreviousSeats);
       throw {
         statusCode: 400,
-        code: 'TIER_EXHAUSTED',
-        message: `The '${tier.name}' pass is sold out.`,
+        code: 'MAX_TICKETS_PER_USER_EXCEEDED',
+        message:
+          allowedRemaining === 0
+            ? `You have already reached the maximum limit of ${MAX_SEATS_PER_USER} people for this event.`
+            : `One user can book for a maximum of ${MAX_SEATS_PER_USER} people. You can book ${allowedRemaining} more spot(s).`,
+      };
+    }
+    const unitPrice = Number(tier.price) || 0;
+    const authoritativePrice = EventService.computeBulkDiscountTotal(
+      unitPrice,
+      seats,
+      event.bulkDiscounts
+    ).finalTotal;
+
+    if (options?.requirePaymentForPaid && authoritativePrice > 0 && !dto.paymentId && !dto.orderId) {
+      throw {
+        statusCode: 402,
+        code: 'PAYMENT_REQUIRED',
+        message: 'Paid tickets must be backed by a verified payment order.',
       };
     }
 
-    // 2. Decrement inventory atomically
-    tier.availableQuantity -= 1;
-    event.attendeeCount += 1;
+    const committedSeats = Math.max(event.attendeeCount || 0, userPreviousSeats);
+    if (event.capacity && committedSeats + seats > event.capacity) {
+      const remaining = Math.max(0, event.capacity - committedSeats);
+      throw {
+        statusCode: 400,
+        code: 'INSUFFICIENT_CAPACITY',
+        message: `Only ${remaining} spot(s) remaining for this event.`,
+      };
+    }
+
+    if (tier.availableQuantity < seats) {
+      throw {
+        statusCode: 400,
+        code: 'TIER_EXHAUSTED',
+        message: `The '${tier.name}' pass does not have enough spots remaining.`,
+      };
+    }
 
     // 3. Generate unique individual ticket identifier
     const ticketId = `ALT-TK-${crypto.randomUUID()}`;
@@ -193,7 +269,7 @@ export class TicketService {
       eventId: event.id,
       userId: user.id,
       userName: user.name,
-      userPhone: user.phone || dto.userPhone || '+91 95152 33587',
+      userPhone: user.phone || dto.userPhone || '',
       eventTitle: event.title,
       eventDate: event.date,
       eventDateDisplay: event.dateDisplay,
@@ -209,8 +285,8 @@ export class TicketService {
       eventCoverImage: event.coverImage,
       ticketTypeId: tier.id,
       ticketTypeName: tier.name,
-      price: typeof dto.price === 'number' && dto.price > 0 ? dto.price : (tier.price * Math.max(1, dto.seats || 1)),
-      seats: Math.max(1, dto.seats || 1),
+      price: authoritativePrice,
+      seats,
       selectedLevel: dto.selectedLevel,
       pacePalId: dto.pacePalId,
       pacePalName: dto.pacePalName,
@@ -229,11 +305,13 @@ export class TicketService {
       orderId: dto.orderId,
       paymentSignature: dto.paymentSignature,
       paymentStatus: dto.paymentStatus || (tier.price > 0 && dto.paymentId ? 'paid' : (tier.price === 0 ? 'free' : 'pending')),
+      questionnaireAnswers: Array.isArray(dto.questionnaireAnswers) ? dto.questionnaireAnswers : [],
+      guestSeats: Array.isArray(dto.guestSeats) ? dto.guestSeats : [],
     };
 
     await DatabaseService.upsert('tickets', ticket);
     this.tickets.set(ticketId, ticket);
-    await DatabaseService.upsert('events', event);
+    await EventService.applyTicketSeatDelta(event.id, tier.id, seats);
 
     try {
       const { CheckInWaiverService } = require('../checkin-waivers/checkin-waivers.service');
@@ -262,7 +340,7 @@ export class TicketService {
     // Automatically trigger WhatsApp ticket pass dispatch to user's registered phone
     WhatsAppBackendService.sendTicketDispatch({
       ticketId: ticket.id,
-      recipientPhone: ticket.userPhone || user.phone || '+91 95152 33587',
+      recipientPhone: ticket.userPhone || user.phone || '',
       attendeeName: ticket.userName,
       eventTitle: ticket.eventTitle,
       eventDate: ticket.eventDateDisplay || ticket.eventDate,
@@ -273,16 +351,148 @@ export class TicketService {
     }).catch((err) => console.warn('Background WhatsApp automated dispatch notice:', err));
 
     return ticket;
+    });
+  }
+
+  /**
+   * Syncs a ticket's displayed event schedule with the authoritative live event in PostgreSQL.
+   */
+  private static async syncTicketWithLiveEvent(ticket: TicketRecord): Promise<TicketRecord> {
+    if (!ticket?.eventId) return ticket;
+    try {
+      const liveEvent = await EventService.getEventById(ticket.eventId);
+      if (liveEvent) {
+        ticket.eventTitle = liveEvent.title || ticket.eventTitle;
+        ticket.eventDate = liveEvent.date || ticket.eventDate;
+        ticket.eventDateDisplay = liveEvent.dateDisplay || liveEvent.date || ticket.eventDateDisplay;
+        ticket.eventTime = liveEvent.time || ticket.eventTime;
+        ticket.duration = liveEvent.duration || ticket.duration;
+        ticket.eventLocation = liveEvent.meetingPoint || liveEvent.locationCity || ticket.eventLocation;
+        if (liveEvent.coverImage) {
+          ticket.eventCoverImage = liveEvent.coverImage;
+        }
+      }
+    } catch {
+      // Keep existing snapshot if the event was deleted or unavailable
+    }
+    return ticket;
+  }
+
+  /**
+   * Automatically updates all existing tickets for an event when its date/time/duration changes,
+   * refreshes QR payloads & expiration timestamps, persists to PostgreSQL, and notifies users.
+   * Never creates duplicate bookings or requires re-registration/payment.
+   */
+  static async rescheduleEventTickets(event: {
+    id: string;
+    title: string;
+    date: string;
+    dateDisplay?: string;
+    time: string;
+    duration?: string;
+    meetingPoint?: string;
+    locationCity?: string;
+    coverImage?: string;
+  }): Promise<number> {
+    if (!event?.id) return 0;
+
+    const newExpiresAt = parseEventEndDateTime(
+      event.date,
+      event.time,
+      event.duration
+    ).getTime();
+    const notifiedUserIds = new Set<string>();
+    let updatedCount = 0;
+
+    for (const ticket of this.tickets.values()) {
+      if (ticket.eventId !== event.id || ticket.status === 'cancelled') continue;
+
+      ticket.eventTitle = event.title || ticket.eventTitle;
+      ticket.eventDate = event.date || ticket.eventDate;
+      ticket.eventDateDisplay = event.dateDisplay || event.date || ticket.eventDateDisplay;
+      ticket.eventTime = event.time || ticket.eventTime;
+      ticket.duration = event.duration || ticket.duration;
+      ticket.eventLocation = event.meetingPoint || event.locationCity || ticket.eventLocation;
+      if (event.coverImage) {
+        ticket.eventCoverImage = event.coverImage;
+      }
+
+      const qrPayload = generateSafeTicketQrPayload({
+        ticketId: ticket.id,
+        eventId: ticket.eventId,
+        userId: ticket.userId,
+        eventTitle: ticket.eventTitle,
+        locationCity: event.locationCity || ticket.eventLocation,
+        eventDate: ticket.eventDate,
+        eventTime: ticket.eventTime,
+        duration: ticket.duration,
+        ticketTypeName: ticket.ticketTypeName,
+        expiresAt: newExpiresAt,
+      });
+      ticket.qrCode = qrPayload.qrString;
+      ticket.qrSignature = qrPayload.signature;
+      ticket.expiresAt = qrPayload.expiresAt;
+
+      if (ticket.status === 'past' && !isTicketExpired(ticket)) {
+        ticket.status = 'active';
+      }
+
+      this.tickets.set(ticket.id, ticket);
+      await DatabaseService.upsert('tickets', ticket).catch((err) => {
+        console.warn(`[TICKETS] Reschedule persist warning for ${ticket.id}:`, err);
+      });
+      updatedCount++;
+
+      if (ticket.userId && !notifiedUserIds.has(ticket.userId)) {
+        notifiedUserIds.add(ticket.userId);
+        const whenText = `${ticket.eventDateDisplay || ticket.eventDate}${ticket.eventTime ? ` at ${ticket.eventTime}` : ''}`;
+
+        // Save in-app notification in PostgreSQL (works even without an Expo push token)
+        try {
+          const { notificationService } = require('../notifications/notification.service');
+          await notificationService.addNotification({
+            userId: ticket.userId,
+            title: `Schedule updated: ${ticket.eventTitle}`,
+            subtitle: 'Event time changed',
+            message: `Your existing ticket is still valid. New time: ${whenText}.`,
+            category: 'reminder',
+            actionScreen: '12_my_tickets',
+            metadata: {
+              type: 'event_rescheduled',
+              eventId: event.id,
+              ticketId: ticket.id,
+            },
+          });
+        } catch (err) {
+          console.warn('[TICKETS] In-app reschedule notification warning:', err);
+        }
+
+        // Also send Expo push notification if device token is registered
+        PushNotificationService.sendToUser({
+          userId: ticket.userId,
+          title: `Schedule updated: ${ticket.eventTitle}`,
+          body: `Your existing ticket is still valid. New time: ${whenText}.`,
+          data: {
+            type: 'event_rescheduled',
+            eventId: event.id,
+            ticketId: ticket.id,
+          },
+        }).catch(() => {});
+      }
+    }
+
+    return updatedCount;
   }
 
   /**
    * Retrieves all tickets owned by a specific user.
-   * Auto-evaluates date & time expiration.
+   * Syncs live event schedule from PostgreSQL and auto-evaluates date & time expiration.
    */
   static async getUserTickets(userId: string): Promise<TicketRecord[]> {
     const userTickets: TicketRecord[] = [];
     for (const t of this.tickets.values()) {
       if (t.userId === userId) {
+        await this.syncTicketWithLiveEvent(t);
         const expired = isTicketExpired(t);
         if (expired && t.status !== 'past') {
           t.status = 'past';
@@ -300,7 +510,7 @@ export class TicketService {
 
   /**
    * Retrieves a single ticket by ID.
-   * Auto-evaluates date & time expiration.
+   * Syncs live event schedule from PostgreSQL and auto-evaluates date & time expiration.
    */
   static async getTicketById(ticketId: string): Promise<TicketRecord> {
     const ticket = this.tickets.get(ticketId);
@@ -311,6 +521,7 @@ export class TicketService {
         message: `Ticket '${ticketId}' does not exist.`,
       };
     }
+    await this.syncTicketWithLiveEvent(ticket);
     const expired = isTicketExpired(ticket);
     if (expired && ticket.status !== 'past') {
       ticket.status = 'past';
@@ -322,12 +533,13 @@ export class TicketService {
 
   /**
    * Retrieves all tickets booked for a specific event (for host/gate rosters).
-   * Auto-evaluates date & time expiration.
+   * Syncs live event schedule from PostgreSQL and auto-evaluates date & time expiration.
    */
   static async getEventTickets(eventId: string): Promise<TicketRecord[]> {
     const list: TicketRecord[] = [];
     for (const t of this.tickets.values()) {
-      if (t.eventId === eventId) {
+      if (t.eventId === eventId && t.status !== 'cancelled') {
+        await this.syncTicketWithLiveEvent(t);
         const expired = isTicketExpired(t);
         if (expired && t.status !== 'past') {
           t.status = 'past';
@@ -456,6 +668,13 @@ export class TicketService {
 
   private static async markCheckedInOnce(ticketId: string): Promise<TicketRecord> {
     const ticket = await this.getTicketById(ticketId);
+    if (ticket.status === 'cancelled' || ticket.status === 'past') {
+      throw {
+        statusCode: 400,
+        code: 'TICKET_NOT_ELIGIBLE',
+        message: 'Only active registered tickets can be checked in.',
+      };
+    }
     if (ticket.status === 'checked_in') {
       throw {
         statusCode: 409,
@@ -467,7 +686,256 @@ export class TicketService {
     ticket.checkedInAt = new Date().toISOString();
     await DatabaseService.upsert('tickets', ticket);
     this.tickets.set(ticketId, ticket);
+
+    if (ticket.userId && !ticket.userId.startsWith('usr_guest_')) {
+      try {
+        const { notificationService } = require('../notifications/notification.service');
+        await notificationService.addNotification({
+          userId: ticket.userId,
+          title: `Checked in: ${ticket.eventTitle}`,
+          subtitle: 'Gate scan confirmed',
+          message: `You're checked in for ${ticket.eventTitle}. The Flash Album is open for you now!`,
+          category: 'checkin',
+          actionScreen: '54_scanned_flash_album',
+          metadata: {
+            type: 'checkin_completed',
+            eventId: ticket.eventId,
+            ticketId: ticket.id,
+          },
+        });
+      } catch (err) {
+        console.warn('[TICKETS] Check-in in-app notification warning:', err);
+      }
+
+      PushNotificationService.sendToUser({
+        userId: ticket.userId,
+        title: `Checked in: ${ticket.eventTitle}`,
+        body: `You're checked in! Your Flash Album is now open.`,
+        data: {
+          type: 'checkin_completed',
+          eventId: ticket.eventId,
+          ticketId: ticket.id,
+        },
+      }).catch(() => {});
+    }
+
     return ticket;
+  }
+
+  private static assertTicketOwner(ticket: TicketRecord, actor?: UserRecord): void {
+    if (!actor || ticket.userId !== actor.id) {
+      throw {
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        message: 'You are not authorized to access or modify this ticket.',
+      };
+    }
+  }
+
+  /**
+   * Cancels an athlete's ticket and decrements event attendee count in PostgreSQL.
+   */
+  static async cancelTicket(ticketId: string, reason?: string, actor?: UserRecord): Promise<TicketRecord> {
+    const ticket = await this.getTicketById(ticketId);
+    if (actor && ticket.userId !== actor.id) {
+      const event = await EventService.getEventById(ticket.eventId);
+      await EventService.assertEventAuthorized(event, actor);
+    }
+    if (ticket.status === 'cancelled') return ticket;
+
+    const seats = Math.max(1, Number(ticket.seats) || 1);
+    ticket.status = 'cancelled';
+    ticket.paymentStatus = ticket.price > 0 ? 'refund_initiated' : 'cancelled';
+    if (reason) {
+      (ticket as any).cancelReason = reason;
+    }
+
+    this.tickets.set(ticketId, ticket);
+    await DatabaseService.upsert('tickets', ticket);
+
+    try {
+      await EventService.applyTicketSeatDelta(ticket.eventId, ticket.ticketTypeId, -seats);
+    } catch {}
+
+    return ticket;
+  }
+
+  /**
+   * Transfers a ticket to another athlete name/phone and persists to PostgreSQL.
+   */
+  static async transferTicket(
+    ticketId: string,
+    recipientName: string,
+    recipientPhone: string,
+    actor?: UserRecord
+  ): Promise<TicketRecord> {
+    const ticket = await this.getTicketById(ticketId);
+    this.assertTicketOwner(ticket, actor);
+    const { AuthService } = require('../auth/auth.service');
+    const cleanPhone = recipientPhone.replace(/\D/g, '').slice(-10);
+    const e164 = cleanPhone.length === 10 ? `+91${cleanPhone}` : recipientPhone;
+    const recipientUser = await AuthService.getOrCreateGuestUser(e164, recipientName.trim());
+
+    ticket.userId = recipientUser.id;
+    ticket.userName = recipientName.trim();
+    ticket.userPhone = e164;
+
+    this.tickets.set(ticketId, ticket);
+    await DatabaseService.upsert('tickets', ticket);
+    return ticket;
+  }
+
+  /**
+   * Updates the selected pace group on a ticket and persists to PostgreSQL.
+   */
+  static async updateTicketPace(ticketId: string, selectedLevel: string, actor?: UserRecord): Promise<TicketRecord> {
+    const ticket = await this.getTicketById(ticketId);
+    this.assertTicketOwner(ticket, actor);
+    ticket.selectedLevel = selectedLevel.trim() || ticket.selectedLevel;
+    this.tickets.set(ticketId, ticket);
+    await DatabaseService.upsert('tickets', ticket);
+    return ticket;
+  }
+
+  /**
+   * Builds/returns normalized group seats for a multi-seat ticket.
+   */
+  static async getGroupSeats(ticketId: string, actor?: UserRecord): Promise<{
+    ticketId: string;
+    totalSeats: number;
+    ticketTypeName: string;
+    seats: TicketGuestSeatRecord[];
+  }> {
+    const ticket = await this.getTicketById(ticketId);
+    if (actor) {
+      this.assertTicketOwner(ticket, actor);
+    }
+    const totalSeats = Math.max(2, Number(ticket.seats) || 2);
+    const savedMap = new Map<number, TicketGuestSeatRecord>();
+    for (const s of ticket.guestSeats || []) {
+      savedMap.set(Number(s.seatNumber), s);
+    }
+
+    const seats: TicketGuestSeatRecord[] = [];
+    for (let num = 1; num <= totalSeats; num++) {
+      if (num === 1) {
+        seats.push({
+          seatNumber: 1,
+          guestName: ticket.userName || 'You',
+          guestPhone: ticket.userPhone,
+          status: 'claimed',
+        });
+        continue;
+      }
+      const existing = savedMap.get(num);
+      seats.push(
+        existing || {
+          seatNumber: num,
+          guestName: '',
+          status: 'open',
+          inviteLink: `https://altcrew.in/pass/${ticket.id}?seat=${num}`,
+        }
+      );
+    }
+
+    return {
+      ticketId: ticket.id,
+      totalSeats,
+      ticketTypeName: ticket.ticketTypeName || 'Group Ticket',
+      seats,
+    };
+  }
+
+  /**
+   * Sends/persists a seat invite for a multi-seat ticket into ticket_invites & tickets.guest_seats.
+   */
+  static async inviteGroupSeat(
+    ticketId: string,
+    seatNumber: number,
+    guestName: string,
+    guestPhone: string,
+    inviter: UserRecord
+  ): Promise<{ seats: TicketGuestSeatRecord[]; inviteLink: string }> {
+    const ticket = await this.getTicketById(ticketId);
+    this.assertTicketOwner(ticket, inviter);
+    const cleanPhone = (guestPhone || '').replace(/\D/g, '').slice(-10);
+    const e164 = cleanPhone.length === 10 ? `+91${cleanPhone}` : (guestPhone || '');
+    const inviteLink = `https://altcrew.in/pass/${ticket.id}?seat=${seatNumber}`;
+
+    const seatsData = await this.getGroupSeats(ticketId);
+    const nextSeats = seatsData.seats.map((s) =>
+      s.seatNumber === seatNumber
+        ? {
+            ...s,
+            guestName: guestName.trim() || `Seat ${seatNumber}`,
+            guestPhone: e164 || undefined,
+            status: 'invited' as const,
+            inviteLink,
+            updatedAt: new Date().toISOString(),
+          }
+        : s
+    );
+
+    ticket.guestSeats = nextSeats;
+    this.tickets.set(ticket.id, ticket);
+    await DatabaseService.upsert('tickets', ticket);
+
+    if (DatabaseService.isConnected()) {
+      const claimTokenHash = crypto
+        .createHash('sha256')
+        .update(`${ticket.id}:${seatNumber}:${e164 || guestName}`)
+        .digest('hex');
+      await DatabaseService.query(
+        `INSERT INTO public.ticket_invites
+          (ticket_id, invited_by, invitee_phone_e164, invitee_name, seat_number, claim_token_hash, expires_at, status)
+         VALUES ($1, NULL, $2, $3, $4, $5, NOW() + INTERVAL '7 days', 'invited')
+         ON CONFLICT (claim_token_hash) DO UPDATE SET
+           invitee_name = EXCLUDED.invitee_name,
+           invitee_phone_e164 = EXCLUDED.invitee_phone_e164,
+           status = 'invited';`,
+        [ticket.id, e164 || null, guestName.trim() || null, seatNumber, claimTokenHash]
+      ).catch((e: any) => console.warn('[TICKETS] PG ticket_invites insert note:', e.message));
+      void inviter;
+    }
+
+    return { seats: nextSeats, inviteLink };
+  }
+
+  /**
+   * Updates claimed/open/invited state on a group ticket seat and persists to PostgreSQL.
+   */
+  static async updateGroupSeatStatus(
+    ticketId: string,
+    seatNumber: number,
+    status: 'open' | 'invited' | 'claimed',
+    guestName?: string,
+    actor?: UserRecord
+  ): Promise<TicketGuestSeatRecord[]> {
+    const ticket = await this.getTicketById(ticketId);
+    this.assertTicketOwner(ticket, actor);
+    const seatsData = await this.getGroupSeats(ticketId);
+    const nextSeats = seatsData.seats.map((s) =>
+      s.seatNumber === seatNumber
+        ? {
+            ...s,
+            status,
+            guestName: guestName?.trim() || s.guestName || (status === 'claimed' ? `Guest ${seatNumber}` : ''),
+            updatedAt: new Date().toISOString(),
+          }
+        : s
+    );
+    ticket.guestSeats = nextSeats;
+    this.tickets.set(ticket.id, ticket);
+    await DatabaseService.upsert('tickets', ticket);
+
+    if (DatabaseService.isConnected() && status === 'claimed') {
+      await DatabaseService.query(
+        `UPDATE public.ticket_invites SET status = 'claimed', claimed_at = NOW()
+         WHERE ticket_id = $1 AND seat_number = $2;`,
+        [ticket.id, seatNumber]
+      ).catch(() => {});
+    }
+    return nextSeats;
   }
 
   // --- Seed Data for PacePals & Tickets ---

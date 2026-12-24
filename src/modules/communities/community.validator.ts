@@ -32,6 +32,36 @@ export class CommunityValidator {
     next();
   }
 
+  static validateUpdateCommunity(req: Request, res: Response, next: NextFunction): void {
+    const { name, handle, description } = req.body || {};
+
+    if (name !== undefined) {
+      const trimmed = String(name).trim();
+      if (!trimmed) {
+        res.status(400).json({
+          success: false,
+          error: { code: 'INVALID_NAME', message: 'Community name cannot be empty.' },
+        });
+        return;
+      }
+      req.body.name = trimmed;
+    }
+
+    if (handle !== undefined) {
+      let cleanHandle = String(handle).trim().toLowerCase().replace(/[^a-z0-9_.-]/g, '');
+      if (cleanHandle.length < 2) {
+        cleanHandle = `${cleanHandle}_crew`.replace(/[^a-z0-9_.-]/g, '').slice(0, 30);
+      }
+      req.body.handle = cleanHandle.slice(0, 30);
+    }
+
+    if (description !== undefined) {
+      req.body.description = String(description).trim();
+    }
+
+    next();
+  }
+
   static validateAddStaff(req: Request, res: Response, next: NextFunction): void {
     const { name, email, pinCode, role } = req.body;
 

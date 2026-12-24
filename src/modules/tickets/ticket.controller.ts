@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { TicketService } from './ticket.service';
 import { AuthenticatedRequest } from '../../middlewares/auth.middleware';
 import { AuthService } from '../auth/auth.service';
+import { EventService } from '../events/event.service';
 import { WhatsAppBackendService } from './whatsapp.service';
 import QRCode from 'qrcode';
 import crypto from 'crypto';
@@ -26,13 +27,8 @@ export class TicketController {
    */
   static async bookTicket(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      let user = req.user ? await AuthService.getUserProfile(req.user.sub, req.user) : null;
-      if (!user) {
-        const phone = req.body.userPhone || req.body.phone;
-        const name = req.body.userName || req.body.name;
-        user = await AuthService.getOrCreateGuestUser(phone, name);
-      }
-      const ticket = await TicketService.bookTicket(req.body, user);
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const ticket = await TicketService.bookTicket(req.body, user, { requirePaymentForPaid: true });
       res.status(201).json({
         success: true,
         data: { ticket },
@@ -48,11 +44,7 @@ export class TicketController {
    */
   static async getMyTickets(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      let userId = req.user?.sub;
-      if (!userId) {
-        const guest = await AuthService.getOrCreateGuestUser();
-        userId = guest.id;
-      }
+      const userId = req.user!.sub;
       const tickets = await TicketService.getUserTickets(userId);
       res.status(200).json({
         success: true,
@@ -65,12 +57,17 @@ export class TicketController {
 
   /**
    * GET /api/v1/tickets/:id
-   * Single pass details & verified QR code
+   * Single pass details & verified QR code (Owner or Event Host only)
    */
-  static async getTicketById(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async getTicketById(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
       const ticket = await TicketService.getTicketById(id);
+      if (ticket.userId !== user.id) {
+        const event = await EventService.getEventById(ticket.eventId);
+        await EventService.assertEventAuthorized(event, user);
+      }
       const qrDataUrl = await QRCode.toDataURL(ticket.qrCode, {
         errorCorrectionLevel: 'M',
         margin: 2,
@@ -95,6 +92,15 @@ export class TicketController {
         return;
       }
       const ticket = await TicketService.getTicketById(req.params.ticketId);
+      const event = await EventService.getEventById(ticket.eventId);
+      const authorizedHost = await EventService.isEventAuthorized(event, await AuthService.getUserProfile(req.user!.sub, req.user));
+      if (!authorizedHost) {
+        res.status(403).json({
+          success: false,
+          error: { code: 'FORBIDDEN', message: 'Only the event host or authorized staff can verify tickets for this event.' },
+        });
+        return;
+      }
       const verification = verifySafeTicketQrPayload(ticket.qrCode);
       if (
         !verification.valid ||
@@ -272,14 +278,14 @@ export class TicketController {
       } = req.body;
 
       const result = await WhatsAppBackendService.sendTicketDispatch({
-        ticketId: ticketId || 'ALT-TK-20413',
-        recipientPhone: recipientPhone || '9515233587',
-        attendeeName: attendeeName || 'Athlete',
-        eventTitle: eventTitle || 'SUNDAY LONG RUN',
-        eventDate: eventDate || 'Sunday Morning',
-        eventTime: eventTime || '06:00 AM',
-        eventLocation: eventLocation || 'Cubbon Park Bandstand, Bengaluru',
-        selectedPace: selectedPace || 'Fast & Spicy',
+        ticketId: ticketId || '',
+        recipientPhone: recipientPhone || '',
+        attendeeName: attendeeName || '',
+        eventTitle: eventTitle || '',
+        eventDate: eventDate || '',
+        eventTime: eventTime || '',
+        eventLocation: eventLocation || '',
+        selectedPace: selectedPace || '',
         dispatchedFrom,
       });
 
@@ -288,12 +294,12 @@ export class TicketController {
         data: {
           notification: {
             id: result.messageId,
-            ticketId: ticketId || 'ALT-TK-20413',
+            ticketId: ticketId || '',
             recipientPhone: result.targetPhone,
-            attendeeName: attendeeName || 'Athlete',
+            attendeeName: attendeeName || '',
             status: 'dispatched',
             provider: result.provider,
-            dispatchedFrom: 'Alt Crew Athletics Official (+91 95152 33587)',
+            dispatchedFrom: dispatchedFrom || 'Alt Crew',
             dispatchedAt: new Date().toISOString(),
             draftText: result.messageText,
             whatsappDeepLink: result.whatsappDeepLink,
@@ -309,14 +315,100 @@ export class TicketController {
    * GET /api/v1/tickets/event/:eventId
    * Retrieves all tickets booked for an event (Host/Gate scanner view)
    */
-  static async getEventTickets(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async getEventTickets(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { eventId } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const event = await EventService.getEventById(eventId);
+      await EventService.assertEventAuthorized(event, user);
       const tickets = await TicketService.getEventTickets(eventId);
       res.status(200).json({
         success: true,
         data: { tickets },
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async cancelTicket(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const ticket = await TicketService.cancelTicket(id, reason, user);
+      res.status(200).json({ success: true, data: { ticket } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async transferTicket(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const recipientName = String(req.body?.name || req.body?.recipientName || '').trim();
+      const recipientPhone = String(req.body?.phone || req.body?.recipientPhone || '').trim();
+      if (!recipientName || !recipientPhone) {
+        res.status(400).json({
+          success: false,
+          error: { code: 'INVALID_INPUT', message: 'Recipient name and phone are required.' },
+        });
+        return;
+      }
+      const ticket = await TicketService.transferTicket(id, recipientName, recipientPhone, user);
+      res.status(200).json({ success: true, data: { ticket } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async updateTicketPace(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const selectedLevel = String(req.body?.selectedLevel || req.body?.pace || '').trim();
+      const ticket = await TicketService.updateTicketPace(id, selectedLevel, user);
+      res.status(200).json({ success: true, data: { ticket } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getGroupSeats(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const data = await TicketService.getGroupSeats(id, user);
+      res.status(200).json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async inviteGroupSeat(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const seatNumber = Math.max(2, Number(req.body?.seatNumber) || 2);
+      const guestName = String(req.body?.name || req.body?.guestName || '').trim();
+      const guestPhone = String(req.body?.phone || req.body?.guestPhone || '').trim();
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const result = await TicketService.inviteGroupSeat(id, seatNumber, guestName, guestPhone, user);
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async updateGroupSeatStatus(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id, seatNumber } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const seatNum = Math.max(2, Number(seatNumber) || 2);
+      const status = req.body?.status === 'claimed' ? 'claimed' : req.body?.status === 'invited' ? 'invited' : 'open';
+      const guestName = typeof req.body?.guestName === 'string' ? req.body.guestName : undefined;
+      const seats = await TicketService.updateGroupSeatStatus(id, seatNum, status, guestName, user);
+      res.status(200).json({ success: true, data: { seats } });
     } catch (error) {
       next(error);
     }

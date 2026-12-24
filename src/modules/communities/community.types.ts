@@ -40,7 +40,9 @@ export interface CommunityRecord {
   logoUrl: string;
   coverUrl: string;
   memberCount: number;
+  memberIds?: string[];
   hostOwnerId: string;
+  hostPhone?: string;
   locationCity: string;
   membershipTiers: CommunityMembershipTierRecord[];
   announcements: CommunityAnnouncementRecord[];
@@ -55,6 +57,25 @@ export interface CreateCommunityDto {
   locationCity?: string;
   logoUrl?: string;
   coverUrl?: string;
+  hostPhone?: string;
+}
+
+export interface UpdateCommunityDto {
+  name?: string;
+  handle?: string;
+  description?: string;
+  locationCity?: string;
+  logoUrl?: string;
+  coverUrl?: string;
+}
+
+export interface UpsertMembershipTierDto {
+  id?: string;
+  name: string;
+  priceMonthly: number;
+  priceAnnual?: number;
+  perks?: string[];
+  isFeatured?: boolean;
 }
 
 export interface AddStaffDto {
@@ -75,3 +96,26 @@ export interface CreateAnnouncementDto {
   content: string;
   targetGroup?: 'all' | 'members_only' | 'attendees';
 }
+
+export interface MembershipSubscriptionRecord {
+  id: string;
+  communityId: string;
+  planId: string;
+  userId: string;
+  userName: string;
+  status: 'active' | 'cancelled';
+  paymentMethod?: string;
+  monthlyPrice: number;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  cancelledAt?: string;
+}
+
+export interface CommunityMembershipMemberItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  status: 'active' | 'cancelled';
+  avatar?: string;
+}
+

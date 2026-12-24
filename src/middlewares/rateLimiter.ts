@@ -40,3 +40,25 @@ export const otpRequestLimiter = rateLimit({
     },
   },
 });
+
+/**
+ * Strict anti-brute force limiter for verifying OTP codes.
+ * Throttles by IP and target contact to stop 6-digit code guessing.
+ */
+export const otpVerifyLimiter = rateLimit({
+  windowMs: ENV.RATE_LIMIT.OTP_WINDOW_MS,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => {
+    const contact = req.body?.contact || req.body?.phone || req.body?.email || '';
+    return `verify_${req.ip}_${contact}`;
+  },
+  message: {
+    success: false,
+    error: {
+      code: 'OTP_VERIFY_RATE_LIMITED',
+      message: 'Too many verification attempts. Please wait before trying again.',
+    },
+  },
+});

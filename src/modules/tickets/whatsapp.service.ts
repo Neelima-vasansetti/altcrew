@@ -27,7 +27,7 @@ export interface WhatsAppDispatchResult {
  */
 export class WhatsAppBackendService {
   private static officialDisplayNumber =
-    process.env.OFFICIAL_WHATSAPP_NUMBER || '+91 95152 33587';
+    process.env.OFFICIAL_WHATSAPP_NUMBER || '';
 
   // In-memory dispatch log for audit trail
   private static dispatchLog: WhatsAppDispatchResult[] = [];
@@ -36,7 +36,7 @@ export class WhatsAppBackendService {
    * Builds the official Alt Crew message text for a ticket dispatch.
    */
   static buildMessageText(payload: WhatsAppDispatchPayload): string {
-    const cleanPhone = (payload.recipientPhone || '9515233587').replace(/[^0-9]/g, '');
+    const cleanPhone = (payload.recipientPhone || '').replace(/[^0-9]/g, '');
     const normalizedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
 
     return [
@@ -50,7 +50,7 @@ export class WhatsAppBackendService {
       `📍 *EVENT DETAILS*`,
       `• *Session:* ${payload.eventTitle || 'SUNDAY LONG RUN'}`,
       `• *When:* ${payload.eventDate || 'Sunday Morning'} at ${payload.eventTime || '06:00 AM'}`,
-      `• *Meeting Point:* ${payload.eventLocation || 'Cubbon Park Bandstand, Bengaluru'}`,
+      `• *Meeting Point:* ${payload.eventLocation || 'See event details'}`,
       `• *Pace / Group:* ${payload.selectedPace || 'General Pace'}`,
       `• *Ticket Pass ID:* \`${payload.ticketId}\``,
       `━━━━━━━━━━━━━━━━━━━━━`,
@@ -86,7 +86,7 @@ export class WhatsAppBackendService {
    * actually open WhatsApp on the user's device.
    */
   static async sendTicketDispatch(payload: WhatsAppDispatchPayload): Promise<WhatsAppDispatchResult> {
-    const cleanPhone = (payload.recipientPhone || '9515233587').replace(/[^0-9]/g, '');
+    const cleanPhone = (payload.recipientPhone || '').replace(/[^0-9]/g, '');
     const normalizedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
     const messageText = this.buildMessageText(payload);
     const whatsappDeepLink = this.buildWhatsAppDeepLink(normalizedPhone, messageText);

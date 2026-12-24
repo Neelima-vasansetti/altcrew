@@ -1,3 +1,5 @@
+export type GenderOption = 'woman' | 'man' | 'non_binary' | 'prefer_not_to_say';
+
 export type ActivityType =
   | 'Running'
   | 'Walking'
@@ -6,14 +8,31 @@ export type ActivityType =
   | 'Trekking'
   | 'Yoga'
   | 'Strength'
+  | 'Lifting'
+  | 'Pilates'
   | 'Swimming'
   | 'HIIT'
   | 'Pickleball'
+  | 'Badminton'
   | 'Dance'
+  | 'Breathwork'
+  | 'Meditation'
+  | 'Ice bath'
+  | 'Food'
+  | 'Social'
+  | 'Women only'
+  | 'Young professionals'
+  | 'Cricket'
+  | 'Tennis'
+  | 'Volleyball'
+  | 'Boxing'
+  | 'Sober'
   | 'Climbing'
   | 'Football'
   | 'Hiking'
-  | 'Triathlon';
+  | 'Triathlon'
+  | 'Combat'
+  | (string & {});
 
 export type UserRole = 'attendee' | 'organiser';
 
@@ -33,8 +52,13 @@ export interface UserRecord {
   name: string;
   phone?: string;
   email?: string;
+  gender?: GenderOption;
+  dateOfBirth?: string;
+  preferredRadiusKm?: number;
   avatarUrl?: string;
   activityInterests: ActivityType[];
+  joinedCommunityIds?: string[];
+  savedEventIds?: string[];
   defaultNameVisibility: boolean;
   role: UserRole;
   createdAt: string;
@@ -54,6 +78,9 @@ export interface VerifyOtpDto {
   name?: string;
   role?: UserRole;
   interests?: ActivityType[];
+  gender?: GenderOption;
+  dateOfBirth?: string;
+  preferredRadiusKm?: number;
 }
 
 export interface RefreshTokenDto {
@@ -62,8 +89,13 @@ export interface RefreshTokenDto {
 
 export interface UpdateProfileDto {
   name?: string;
+  email?: string;
+  gender?: GenderOption;
+  dateOfBirth?: string;
+  preferredRadiusKm?: number;
   avatarUrl?: string;
   activityInterests?: ActivityType[];
+  savedEventIds?: string[];
   defaultNameVisibility?: boolean;
   role?: UserRole;
   location?: UserLocation;

@@ -16,6 +16,7 @@ export class DatabaseService {
   private static writeLocks = new Map<string, Promise<void>>();
   private static initialized = false;
   private static initPromise: Promise<void> | null = null;
+  private static closePromise: Promise<void> | null = null;
   private static isConnectedToPg = false;
 
   /**
@@ -44,6 +45,9 @@ export class DatabaseService {
         max: ENV.DATABASE.MAX_POOL,
         idleTimeoutMillis: ENV.DATABASE.IDLE_TIMEOUT_MS,
         connectionTimeoutMillis: ENV.DATABASE.CONNECTION_TIMEOUT_MS,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10000,
+        allowExitOnIdle: true,
       });
 
       this.pool.on('error', (err) => {
@@ -70,7 +74,7 @@ export class DatabaseService {
       // 3. Auto-create the events table if it doesn't exist
       await this.ensureEventsTable();
     } catch (err: any) {
-      console.error('[DB] ❌ Failed to connect to PostgreSQL:', err.message);
+      console.error('[DB] ❌ Failed to connect to PostgreSQL:', err?.message || err?.code || String(err));
       this.initialized = true;
       // Do not crash, keep local JSON cache alive as resilient fallback
     }
@@ -99,12 +103,74 @@ export class DatabaseService {
 
       // Ensure alias view 'events' points to 'app_events' for universal pgAdmin querying
       await this.pool.query(`
+        ALTER TABLE profiles
+          ADD COLUMN IF NOT EXISTS saved_event_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+          ADD COLUMN IF NOT EXISTS host_payout JSONB,
+          ADD COLUMN IF NOT EXISTS gender VARCHAR(32),
+          ADD COLUMN IF NOT EXISTS date_of_birth VARCHAR(16),
+          ADD COLUMN IF NOT EXISTS preferred_radius_km INTEGER;
+      `);
+      await this.pool.query(`
         ALTER TABLE tickets
           ADD COLUMN IF NOT EXISTS payment_id TEXT,
           ADD COLUMN IF NOT EXISTS order_id TEXT,
           ADD COLUMN IF NOT EXISTS payment_signature TEXT,
           ADD COLUMN IF NOT EXISTS payment_status TEXT,
-          ADD COLUMN IF NOT EXISTS seats INTEGER NOT NULL DEFAULT 1;
+          ADD COLUMN IF NOT EXISTS seats INTEGER NOT NULL DEFAULT 1,
+          ADD COLUMN IF NOT EXISTS questionnaire_answers JSONB NOT NULL DEFAULT '[]'::jsonb,
+          ADD COLUMN IF NOT EXISTS guest_seats JSONB NOT NULL DEFAULT '[]'::jsonb;
+      `);
+      await this.pool.query(`
+        ALTER TABLE shoes
+          ADD COLUMN IF NOT EXISTS remind_at_km NUMERIC(8, 2),
+          ADD COLUMN IF NOT EXISTS is_retired BOOLEAN NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS today_photo_url TEXT;
+      `);
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS public.event_waitlist (
+          id VARCHAR(64) PRIMARY KEY,
+          event_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          user_name VARCHAR(128) NOT NULL DEFAULT 'Athlete',
+          user_phone VARCHAR(32),
+          position INT NOT NULL DEFAULT 1,
+          status VARCHAR(32) NOT NULL DEFAULT 'waiting',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (event_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS public.event_feedback (
+          id VARCHAR(64) PRIMARY KEY,
+          event_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          user_name VARCHAR(128) NOT NULL DEFAULT 'Athlete',
+          rating VARCHAR(32) NOT NULL DEFAULT '',
+          tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+          note TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        ALTER TABLE public.album_photos
+          ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+        UPDATE public.album_photos
+          SET expires_at = timestamp + INTERVAL '24 hours'
+          WHERE expires_at IS NULL AND timestamp IS NOT NULL;
+        ALTER TABLE public.photo_removals DROP CONSTRAINT IF EXISTS photo_removals_photo_id_fkey;
+        ALTER TABLE public.photo_removals
+          ADD COLUMN IF NOT EXISTS event_id VARCHAR(64),
+          ADD COLUMN IF NOT EXISTS photo_uri TEXT,
+          ADD COLUMN IF NOT EXISTS added_by TEXT,
+          ADD COLUMN IF NOT EXISTS added_at_label TEXT,
+          ADD COLUMN IF NOT EXISTS reason_text TEXT,
+          ADD COLUMN IF NOT EXISTS note TEXT,
+          ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'pending';
+        ALTER TABLE public.ticket_invites
+          ADD COLUMN IF NOT EXISTS invitee_name TEXT,
+          ADD COLUMN IF NOT EXISTS seat_number INTEGER,
+          ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'invited';
+        ALTER TABLE public.payment_bookings
+          ADD COLUMN IF NOT EXISTS questionnaire_answers JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE IF EXISTS public.shoes
+          ADD COLUMN IF NOT EXISTS photo_url TEXT;
       `);
       await this.pool.query('CREATE OR REPLACE VIEW events AS SELECT * FROM app_events;');
 
@@ -178,12 +244,27 @@ export class DatabaseService {
    * Graceful disconnect on server termination
    */
   static async close(): Promise<void> {
-    if (this.pool) {
-      await this.pool.end();
-      this.pool = null;
-      this.isConnectedToPg = false;
-      console.log('[DB] PostgreSQL pool closed');
-    }
+    if (this.closePromise) return this.closePromise;
+    if (!this.pool) return;
+
+    const poolToClose = this.pool;
+    this.pool = null;
+    this.isConnectedToPg = false;
+    this.initialized = false;
+    this.initPromise = null;
+
+    this.closePromise = (async () => {
+      try {
+        await poolToClose.end();
+        console.log('[DB] PostgreSQL pool closed');
+      } catch (err: any) {
+        console.warn('[DB] PostgreSQL pool close warning:', err?.message || err);
+      } finally {
+        this.closePromise = null;
+      }
+    })();
+
+    return this.closePromise;
   }
 
   // --- Collection Abstraction Methods (for rapid disk/cache prototyping) ---
@@ -228,6 +309,18 @@ export class DatabaseService {
             this.cache.set(collection, pgCommunities);
             return [...pgCommunities] as T[];
           }
+        } else if (collection === 'shoes') {
+          const pgShoes = await this.loadShoesFromPg();
+          if (pgShoes.length > 0) {
+            this.cache.set(collection, pgShoes);
+            return [...pgShoes] as T[];
+          }
+        } else if (collection === 'notifications') {
+          const pgNotifs = await this.loadNotificationsFromPg();
+          if (pgNotifs.length > 0) {
+            this.cache.set(collection, pgNotifs);
+            return [...pgNotifs] as T[];
+          }
         }
       } catch (e: any) {
         console.warn(`[DB] Error loading ${collection} from PG in getCollection:`, e.message);
@@ -259,14 +352,9 @@ export class DatabaseService {
     await this.init();
     this.cache.set(collection, [...items]);
 
-    // When connected to PostgreSQL, all persistence is strictly in PostgreSQL database tables!
-    // No local JSON files are created or updated on disk.
+    // When connected to PostgreSQL, single-record mutations already persist via upsert().
+    // Keep saveCollection cache-only in PG mode so updating one community does not rewrite every row.
     if (this.isConnectedToPg) {
-      if (collection === 'communities') {
-        for (const item of items) {
-          await this.saveCommunityToPg(item);
-        }
-      }
       return;
     }
 
@@ -283,7 +371,7 @@ export class DatabaseService {
       } catch (err) {
         try {
           await fs.unlink(tmpPath);
-        } catch {}
+        } catch { }
         console.error(`[DB] Error saving collection [${collection}]:`, err);
         throw err;
       }
@@ -367,11 +455,45 @@ export class DatabaseService {
   }
 
   /**
-   * Deletes an item from the collection by ID
+   * Deletes an item from PostgreSQL for supported relational collections.
+   */
+  private static async deleteFromPgByCollection(collection: string, id: string): Promise<void> {
+    if (!this.pool || !this.isConnectedToPg || !id) return;
+    try {
+      if (collection === 'shoes') {
+        await this.query('DELETE FROM shoes WHERE id = $1;', [id]);
+        console.log(`[DB] 🗑️ Deleted shoe (${id}) from PostgreSQL.`);
+      } else if (collection === 'events') {
+        await this.query('DELETE FROM tickets WHERE event_id = $1;', [id]);
+        await this.query('DELETE FROM app_events WHERE id = $1;', [id]);
+        console.log(`[DB] 🗑️ Deleted event (${id}) from PostgreSQL.`);
+      } else if (collection === 'communities') {
+        await this.query('DELETE FROM communities WHERE id = $1;', [id]);
+        console.log(`[DB] 🗑️ Deleted community (${id}) from PostgreSQL.`);
+      } else if (collection === 'tickets') {
+        await this.query('DELETE FROM tickets WHERE id = $1;', [id]);
+        console.log(`[DB] 🗑️ Deleted ticket (${id}) from PostgreSQL.`);
+      } else if (collection === 'signed_waivers') {
+        await this.query('DELETE FROM signed_waivers WHERE id = $1;', [id]);
+        console.log(`[DB] 🗑️ Deleted signed waiver (${id}) from PostgreSQL.`);
+      } else if (collection === 'notifications') {
+        await this.query('DELETE FROM notifications WHERE id = $1;', [id]);
+        console.log(`[DB] 🗑️ Deleted notification (${id}) from PostgreSQL.`);
+      } else if (collection === 'users') {
+        await this.query('UPDATE app_users SET is_active = false, updated_at = NOW() WHERE id = $1;', [id]);
+      }
+    } catch (err: any) {
+      console.error(`[DB] ❌ Error deleting ${collection} (${id}) from PostgreSQL:`, err.message);
+    }
+  }
+
+  /**
+   * Deletes an item from the collection by ID (PostgreSQL + local cache)
    */
   static async delete(collection: string, id: string): Promise<boolean> {
     const all = await this.getCollection<any>(collection, []);
     const filtered = all.filter((item) => item.id !== id);
+    await this.deleteFromPgByCollection(collection, id);
     await this.saveCollection(collection, filtered);
     return filtered.length < all.length;
   }
@@ -413,11 +535,17 @@ export class DatabaseService {
       const isCurrentLocation = location.isCurrentLocation !== false;
       const shoes = JSON.stringify(user.shoes || []);
       const joinedCommunityIds = JSON.stringify(user.joinedCommunityIds || []);
+      const savedEventIds = JSON.stringify(Array.isArray(user.savedEventIds) ? user.savedEventIds : []);
       const pushTokens = JSON.stringify(user.pushTokens || []);
       const notifications = JSON.stringify(user.notifications || []);
       const createdAt = user.createdAt ? new Date(user.createdAt) : new Date();
       const updatedAt = user.updatedAt ? new Date(user.updatedAt) : new Date();
       const visibility = user.defaultNameVisibility !== false;
+      const gender = typeof user.gender === 'string' ? user.gender : null;
+      const dateOfBirth = typeof user.dateOfBirth === 'string' ? user.dateOfBirth : null;
+      const preferredRadiusKm = Number.isFinite(Number(user.preferredRadiusKm))
+        ? Math.round(Number(user.preferredRadiusKm))
+        : null;
 
       // 1. Upsert app_users (Source of truth for account, credentials, and role)
       await this.query(`
@@ -432,16 +560,17 @@ export class DatabaseService {
           updated_at = EXCLUDED.updated_at;
       `, [uuid, phone, email, role, pushTokens, notifications, createdAt, updatedAt]);
 
-      // 2. Upsert profiles (Athlete display data, location selector, shoe locker)
+      // 2. Upsert profiles (Athlete display data, location selector, shoe locker, saved events)
       await this.query(`
         INSERT INTO profiles (
           id, display_name, avatar_url, bio, 
           location_city, location_address, location_neighborhood, 
           latitude, longitude, is_current_location,
-          shoes, joined_community_ids,
-          pacepals_show_name_default, created_at, updated_at
+          shoes, joined_community_ids, saved_event_ids,
+          pacepals_show_name_default, gender, date_of_birth, preferred_radius_km,
+          created_at, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14, $15)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13::jsonb, $14, $15, $16, $17, $18, $19)
         ON CONFLICT (id) DO UPDATE SET
           display_name = EXCLUDED.display_name,
           avatar_url = EXCLUDED.avatar_url,
@@ -454,14 +583,19 @@ export class DatabaseService {
           is_current_location = EXCLUDED.is_current_location,
           shoes = EXCLUDED.shoes,
           joined_community_ids = EXCLUDED.joined_community_ids,
+          saved_event_ids = EXCLUDED.saved_event_ids,
           pacepals_show_name_default = EXCLUDED.pacepals_show_name_default,
+          gender = COALESCE(EXCLUDED.gender, profiles.gender),
+          date_of_birth = COALESCE(EXCLUDED.date_of_birth, profiles.date_of_birth),
+          preferred_radius_km = COALESCE(EXCLUDED.preferred_radius_km, profiles.preferred_radius_km),
           updated_at = EXCLUDED.updated_at;
       `, [
         uuid, displayName, avatarUrl, bio,
         locationCity, locationAddress, locationNeighborhood,
         latitude, longitude, isCurrentLocation,
-        shoes, joinedCommunityIds,
-        visibility, createdAt, updatedAt
+        shoes, joinedCommunityIds, savedEventIds,
+        visibility, gender, dateOfBirth, preferredRadiusKm,
+        createdAt, updatedAt
       ]);
 
       // 3. Upsert activity interests
@@ -500,15 +634,19 @@ export class DatabaseService {
           COALESCE(p.avatar_url, '') as "avatarUrl",
           COALESCE(p.bio, '') as bio,
           json_build_object(
-            'city', COALESCE(p.location_city, 'Chennai'),
+            'city', COALESCE(p.location_city, ''),
             'address', COALESCE(p.location_address, ''),
             'neighborhood', COALESCE(p.location_neighborhood, ''),
-            'coordinates', json_build_object('latitude', COALESCE(p.latitude, 13.0827), 'longitude', COALESCE(p.longitude, 80.2707)),
-            'isCurrentLocation', COALESCE(p.is_current_location, true)
+            'coordinates', json_build_object('latitude', COALESCE(p.latitude, 0), 'longitude', COALESCE(p.longitude, 0)),
+            'isCurrentLocation', COALESCE(p.is_current_location, false)
           ) as location,
           COALESCE(p.shoes, '[]'::jsonb) as shoes,
           COALESCE(p.joined_community_ids, '[]'::jsonb) as "joinedCommunityIds",
+          COALESCE(p.saved_event_ids, '[]'::jsonb) as "savedEventIds",
           COALESCE(p.pacepals_show_name_default, true) as "defaultNameVisibility",
+          p.gender as gender,
+          p.date_of_birth as "dateOfBirth",
+          p.preferred_radius_km as "preferredRadiusKm",
           u.created_at as "createdAt",
           u.updated_at as "updatedAt",
           COALESCE(
@@ -519,12 +657,19 @@ export class DatabaseService {
         LEFT JOIN profiles p ON u.id = p.id::text
         WHERE u.is_active = true;
       `);
-      return res.rows.map(r => ({
-        ...r,
-        activityInterests: Array.isArray(r.activityInterests) 
-          ? r.activityInterests.map((a: string) => a.charAt(0).toUpperCase() + a.slice(1)) 
-          : ['Running'],
-      }));
+      return res.rows.map(r => {
+        const rawName = typeof r.name === 'string' ? r.name.trim() : '';
+        const cleanName = ['athlete', 'altcrew athlete', 'guest', 'host', 'host captain'].includes(rawName.toLowerCase())
+          ? ''
+          : rawName;
+        return {
+          ...r,
+          name: cleanName,
+          activityInterests: Array.isArray(r.activityInterests)
+            ? r.activityInterests.map((a: string) => a.charAt(0).toUpperCase() + a.slice(1))
+            : ['Running'],
+        };
+      });
     } catch (err: any) {
       console.error('[DB] Error loading users from PostgreSQL:', err.message);
       return [];
@@ -541,22 +686,22 @@ export class DatabaseService {
     }
     try {
       const id = event.id;
-      const title = event.title || 'Athletic Community Session';
-      const communityId = event.communityId || 'comm_stride';
-      const communityName = event.communityName || 'Stride Collective';
+      const title = event.title || '';
+      const communityId = event.communityId || '';
+      const communityName = event.communityName || '';
       const hostAvatar = event.hostAvatar || '';
       const coverImage = event.coverImage || '';
-      const activity = event.activity || 'Running';
+      const activity = event.activity || '';
       const date = event.date || new Date().toISOString().split('T')[0];
       const dateDisplay = event.dateDisplay || date;
-      const time = event.time || '06:00 AM';
+      const time = event.time || '';
       const distanceKm = typeof event.distanceKm === 'number' ? event.distanceKm : (parseFloat(event.distanceKm) || 0.00);
-      const meetingPoint = event.meetingPoint || 'Community Assembly Base';
-      const locationCity = event.locationCity || 'Hyderabad';
-      const latitude = typeof event.coordinates?.latitude === 'number' ? event.coordinates.latitude : (parseFloat(event.coordinates?.latitude) || 17.3850);
-      const longitude = typeof event.coordinates?.longitude === 'number' ? event.coordinates.longitude : (parseFloat(event.coordinates?.longitude) || 78.4867);
-      const hostName = event.hostName || 'Host Captain';
-      const description = event.description || 'Join our local training session with paced groups and hydration.';
+      const meetingPoint = event.meetingPoint || '';
+      const locationCity = event.locationCity || '';
+      const latitude = typeof event.coordinates?.latitude === 'number' ? event.coordinates.latitude : (parseFloat(event.coordinates?.latitude) || 0);
+      const longitude = typeof event.coordinates?.longitude === 'number' ? event.coordinates.longitude : (parseFloat(event.coordinates?.longitude) || 0);
+      const hostName = event.hostName || '';
+      const description = event.description || '';
       const capacity = typeof event.capacity === 'number' ? event.capacity : (parseInt(event.capacity, 10) || 50);
       const attendeeCount = typeof event.attendeeCount === 'number' ? event.attendeeCount : (parseInt(event.attendeeCount, 10) || 0);
       const refundPolicy = event.refundPolicy || 'Full refund up to 24h before event';
@@ -687,9 +832,30 @@ export class DatabaseService {
       const events = res.rows.map((r: any) => {
         // Prefer rich structured columns with fallback to data JSONB
         const base = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {});
+        const rawCoords = r.coordinates || base.coordinates || {};
         return {
           ...base,
           ...r,
+          eventPrice:
+            r.eventPrice !== null && r.eventPrice !== undefined
+              ? Number(r.eventPrice) || 0
+              : Number(base.eventPrice || 0) || 0,
+          distanceKm:
+            r.distanceKm !== null && r.distanceKm !== undefined
+              ? Number(r.distanceKm) || 0
+              : Number(base.distanceKm || 0) || 0,
+          capacity:
+            r.capacity !== null && r.capacity !== undefined
+              ? Number(r.capacity) || 0
+              : Number(base.capacity || 0) || 0,
+          attendeeCount:
+            r.attendeeCount !== null && r.attendeeCount !== undefined
+              ? Number(r.attendeeCount) || 0
+              : Number(base.attendeeCount || 0) || 0,
+          coordinates: {
+            latitude: Number(rawCoords.latitude) || 0,
+            longitude: Number(rawCoords.longitude) || 0,
+          },
           data: undefined, // avoid nesting
         };
       });
@@ -716,6 +882,7 @@ export class DatabaseService {
           qr_code, qr_signature, purchase_date, expires_at, status, checked_in_at,
           waiver_signed, waiver_signed_at, waiver_version, signature_record_id, waiver_fingerprint,
           payment_id, order_id, payment_signature, payment_status, seats,
+          questionnaire_answers, guest_seats,
           updated_at
         )
         VALUES (
@@ -726,9 +893,14 @@ export class DatabaseService {
           $22, $23, $24, $25, $26, $27,
           $28, $29, $30, $31, $32,
           $33, $34, $35, $36, $37,
+          $38::jsonb, $39::jsonb,
           NOW()
         )
         ON CONFLICT (id) DO UPDATE SET
+          user_id = EXCLUDED.user_id,
+          user_name = EXCLUDED.user_name,
+          user_phone = EXCLUDED.user_phone,
+          selected_level = EXCLUDED.selected_level,
           status = EXCLUDED.status,
           checked_in_at = EXCLUDED.checked_in_at,
           waiver_signed = EXCLUDED.waiver_signed,
@@ -741,6 +913,8 @@ export class DatabaseService {
           payment_signature = EXCLUDED.payment_signature,
           payment_status = EXCLUDED.payment_status,
           seats = EXCLUDED.seats,
+          questionnaire_answers = EXCLUDED.questionnaire_answers,
+          guest_seats = EXCLUDED.guest_seats,
           updated_at = NOW();
       `, [
         ticket.id,
@@ -780,6 +954,8 @@ export class DatabaseService {
         ticket.paymentSignature || null,
         ticket.paymentStatus || (ticket.price > 0 && ticket.paymentId ? 'paid' : 'free'),
         Math.max(1, Number(ticket.seats) || 1),
+        JSON.stringify(ticket.questionnaireAnswers || []),
+        JSON.stringify(ticket.guestSeats || []),
       ]);
       console.log(`[DB] ✅ Ticket "${ticket.id}" saved directly to PostgreSQL!`);
     } catch (err: any) {
@@ -812,7 +988,9 @@ export class DatabaseService {
           waiver_fingerprint as "waiverFingerprint",
           payment_id as "paymentId", order_id as "orderId",
           payment_signature as "paymentSignature", payment_status as "paymentStatus",
-          seats
+          seats,
+          COALESCE(questionnaire_answers, '[]'::jsonb) as "questionnaireAnswers",
+          COALESCE(guest_seats, '[]'::jsonb) as "guestSeats"
         FROM tickets 
         ORDER BY purchase_date DESC;
       `);
@@ -952,10 +1130,10 @@ export class DatabaseService {
       await this.query(`
         INSERT INTO shoes (
           id, user_id, brand, model, nickname, distance_km,
-          wear_threshold_km, is_current, runs, updated_at
+          wear_threshold_km, remind_at_km, is_current, photo_url, runs, updated_at
         )
         VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, NOW()
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, NOW()
         )
         ON CONFLICT (id) DO UPDATE SET
           brand = EXCLUDED.brand,
@@ -963,7 +1141,9 @@ export class DatabaseService {
           nickname = EXCLUDED.nickname,
           distance_km = EXCLUDED.distance_km,
           wear_threshold_km = EXCLUDED.wear_threshold_km,
+          remind_at_km = EXCLUDED.remind_at_km,
           is_current = EXCLUDED.is_current,
+          photo_url = EXCLUDED.photo_url,
           runs = EXCLUDED.runs,
           updated_at = NOW();
       `, [
@@ -974,7 +1154,9 @@ export class DatabaseService {
         shoe.nickname || '',
         typeof shoe.distanceKm === 'number' ? shoe.distanceKm : 0.00,
         typeof shoe.wearThresholdKm === 'number' ? shoe.wearThresholdKm : 800.00,
+        typeof shoe.remindAtKm === 'number' ? shoe.remindAtKm : null,
         Boolean(shoe.isCurrent),
+        shoe.photoUrl || null,
         JSON.stringify(shoe.runs || []),
       ]);
       console.log(`[DB] ✅ Shoe "${shoe.nickname || shoe.model}" saved directly to PostgreSQL!`);
@@ -1017,8 +1199,65 @@ export class DatabaseService {
     }
   }
 
+  static async loadShoesFromPg(): Promise<any[]> {
+    if (!this.pool || !this.isConnectedToPg) {
+      return [];
+    }
+    try {
+      const res = await this.query(`
+        SELECT
+          id,
+          user_id as "userId",
+          brand,
+          model,
+          nickname,
+          COALESCE(distance_km, 0)::float as "distanceKm",
+          COALESCE(wear_threshold_km, 800)::float as "wearThresholdKm",
+          remind_at_km::float as "remindAtKm",
+          COALESCE(is_current, false) as "isCurrent",
+          photo_url as "photoUrl",
+          COALESCE(runs, '[]'::jsonb) as runs,
+          created_at as "createdAt"
+        FROM shoes
+        ORDER BY updated_at DESC;
+      `);
+      return res.rows;
+    } catch (err: any) {
+      console.error('[DB] Error loading shoes from PostgreSQL:', err.message);
+      return [];
+    }
+  }
+
+  static async loadNotificationsFromPg(): Promise<any[]> {
+    if (!this.pool || !this.isConnectedToPg) {
+      return [];
+    }
+    try {
+      const res = await this.query(`
+        SELECT
+          id,
+          user_id as "userId",
+          title,
+          subtitle,
+          message,
+          category,
+          timestamp,
+          time_display as "timeDisplay",
+          COALESCE(read, false) as read,
+          action_screen as "actionScreen",
+          COALESCE(metadata, '{}'::jsonb) as metadata
+        FROM notifications
+        ORDER BY timestamp DESC;
+      `);
+      return res.rows;
+    } catch (err: any) {
+      console.error('[DB] Error loading notifications from PostgreSQL:', err.message);
+      return [];
+    }
+  }
+
   /**
-   * Removes an item by ID
+   * Removes an item by ID (PostgreSQL + local cache)
    */
   static async remove<T extends { id: string }>(
     collection: string,
@@ -1028,6 +1267,7 @@ export class DatabaseService {
     const all = await this.getCollection<T>(collection, defaultSeeds);
     const initialLen = all.length;
     const filtered = all.filter((item) => item.id !== id);
+    await this.deleteFromPgByCollection(collection, id);
 
     if (filtered.length !== initialLen) {
       await this.saveCollection(collection, filtered);

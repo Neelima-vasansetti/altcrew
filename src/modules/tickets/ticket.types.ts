@@ -27,7 +27,7 @@ export interface TicketRecord {
   qrSignature: string; // HMAC-SHA256 signature for anti-counterfeit verification
   purchaseDate: string;
   expiresAt?: number; // Expiration timestamp based on event date & time
-  status: 'active' | 'checked_in' | 'past';
+  status: 'active' | 'checked_in' | 'past' | 'cancelled';
   checkedInAt?: string;
   waiverSigned: boolean;
   waiverSignedAt?: string;
@@ -39,6 +39,17 @@ export interface TicketRecord {
   paymentSignature?: string;
   paymentStatus?: string;
   seats?: number;
+  questionnaireAnswers?: Array<{ id?: string; question: string; answer: string }>;
+  guestSeats?: TicketGuestSeatRecord[];
+}
+
+export interface TicketGuestSeatRecord {
+  seatNumber: number;
+  guestName: string;
+  guestPhone?: string;
+  status: 'open' | 'invited' | 'claimed';
+  inviteLink?: string;
+  updatedAt?: string;
 }
 
 export interface BookTicketDto {
@@ -59,6 +70,8 @@ export interface BookTicketDto {
   orderId?: string;
   paymentSignature?: string;
   paymentStatus?: string;
+  questionnaireAnswers?: Array<{ id?: string; question: string; answer: string }>;
+  guestSeats?: TicketGuestSeatRecord[];
 }
 
 export interface PacePalParticipantRecord {

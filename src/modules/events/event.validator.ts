@@ -100,11 +100,11 @@ export class EventValidator {
     }
 
     if (!meetingPoint || !String(meetingPoint).trim()) {
-      req.body.meetingPoint = 'Community Assembly Point';
+      req.body.meetingPoint = '';
     }
 
     if (!locationCity || !String(locationCity).trim()) {
-      req.body.locationCity = 'Hyderabad';
+      req.body.locationCity = '';
     }
 
     let lat = coordinates && typeof coordinates.latitude === 'number'
@@ -115,9 +115,8 @@ export class EventValidator {
       : parseFloat(coordinates?.longitude);
 
     if (isNaN(lat) || isNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-      // Default to city center coordinates if invalid or unavailable
-      lat = 17.3850;
-      lng = 78.4867;
+      lat = 0;
+      lng = 0;
     }
 
     req.body.coordinates = { latitude: lat, longitude: lng };

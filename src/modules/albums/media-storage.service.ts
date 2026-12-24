@@ -45,6 +45,7 @@ const MIME_BY_EXT: Record<string, string> = {
 export class MediaStorageService {
   private static photosDir = path.join(ENV.STORAGE.UPLOAD_DIR, 'photos');
   private static initialized = false;
+  private static initPromise: Promise<void> | null = null;
   private static internalClient: S3Client | null = null;
   private static signingClient: S3Client | null = null;
 
@@ -58,6 +59,7 @@ export class MediaStorageService {
       region: c.REGION,
       endpoint: endpoint || undefined,
       forcePathStyle: c.FORCE_PATH_STYLE,
+      maxAttempts: 1,
       credentials: c.ACCESS_KEY ? { accessKeyId: c.ACCESS_KEY, secretAccessKey: c.SECRET_KEY } : undefined,
     });
   }
@@ -73,17 +75,25 @@ export class MediaStorageService {
 
   static async init(): Promise<void> {
     if (this.initialized) return;
-    try {
-      if (this.isS3) {
-        await this.ensureBucket();
-        console.log(`[MEDIA] Using S3 bucket '${ENV.STORAGE.S3.BUCKET}' (${ENV.STORAGE.S3.ENDPOINT || 'aws'})`);
-      } else {
-        await fs.mkdir(this.photosDir, { recursive: true });
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      try {
+        if (this.isS3) {
+          await this.ensureBucket();
+          console.log(`[MEDIA] Using S3 bucket '${ENV.STORAGE.S3.BUCKET}' (${ENV.STORAGE.S3.ENDPOINT || 'aws'})`);
+        } else {
+          await fs.mkdir(this.photosDir, { recursive: true });
+        }
+        this.initialized = true;
+      } catch (e) {
+        console.error('[MEDIA] Failed to initialize media storage:', e);
+      } finally {
+        this.initPromise = null;
       }
-      this.initialized = true;
-    } catch (e) {
-      console.error('[MEDIA] Failed to initialize media storage:', e);
-    }
+    })();
+
+    return this.initPromise;
   }
 
   /** Creates the (private) bucket if missing and applies the expiry rule. Safe to run on every start. */
@@ -129,8 +139,32 @@ export class MediaStorageService {
   ): Promise<StoredPhotoResult> {
     await this.init();
 
-    // Clean data URI prefix if present (e.g. data:image/jpeg;base64,...)
-    const cleanBase64 = base64Data.replace(/^data:image\/\w+;base64,/, '');
+    const trimmedInput = (base64Data || '').trim();
+    const internalUploadMatch = trimmedInput.match(/^(?:storage:\/\/|https?:\/\/[^/]+\/uploads\/|\/?uploads\/)(photos\/[^?#]+)/i);
+    if (internalUploadMatch?.[1]) {
+      const storageRef = `${STORAGE_SCHEME}${internalUploadMatch[1]}`;
+      return {
+        id: path.basename(internalUploadMatch[1], path.extname(internalUploadMatch[1])),
+        url: storageRef,
+        filename: path.basename(internalUploadMatch[1]),
+        sizeBytes: 0,
+        uploadedAt: new Date().toISOString(),
+        bibNumbersDetected: bibNumbers,
+      };
+    }
+
+    // Preserve external HTTPS or local blob/file URIs untouched
+    if (/^(blob:|file:|https?:\/\/)/i.test(trimmedInput)) {
+      return {
+        id: `ph_ext_${Date.now()}`,
+        url: trimmedInput,
+        filename: originalName,
+        sizeBytes: 0,
+        uploadedAt: new Date().toISOString(),
+        bibNumbersDetected: bibNumbers,
+      };
+    }
+    const cleanBase64 = base64Data.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
 
     const ext = (path.extname(originalName) || '.jpg').toLowerCase();
@@ -139,16 +173,24 @@ export class MediaStorageService {
 
     let url: string;
     if (this.isS3) {
-      await this.s3.send(
-        new PutObjectCommand({
-          Bucket: ENV.STORAGE.S3.BUCKET,
-          Key: `${PHOTO_PREFIX}${filename}`,
-          Body: buffer,
-          ContentType: MIME_BY_EXT[ext] || 'application/octet-stream',
-        })
-      );
-      url = `${STORAGE_SCHEME}${PHOTO_PREFIX}${filename}`;
+      try {
+        await this.s3.send(
+          new PutObjectCommand({
+            Bucket: ENV.STORAGE.S3.BUCKET,
+            Key: `${PHOTO_PREFIX}${filename}`,
+            Body: buffer,
+            ContentType: MIME_BY_EXT[ext] || 'application/octet-stream',
+          })
+        );
+        url = `${STORAGE_SCHEME}${PHOTO_PREFIX}${filename}`;
+      } catch (s3Err) {
+        console.warn('[MEDIA] S3 upload failed, falling back to local /uploads/photos:', (s3Err as any)?.message || s3Err);
+        await fs.mkdir(this.photosDir, { recursive: true });
+        await fs.writeFile(path.join(this.photosDir, filename), buffer);
+        url = `/uploads/photos/${filename}`;
+      }
     } else {
+      await fs.mkdir(this.photosDir, { recursive: true });
       await fs.writeFile(path.join(this.photosDir, filename), buffer);
       // Public URL served by express.static on /uploads
       url = `/uploads/photos/${filename}`;
@@ -166,14 +208,55 @@ export class MediaStorageService {
 
   /**
    * Turns a persisted reference into a URL the client can fetch.
-   * storage://... -> short-lived pre-signed URL; anything else (legacy /uploads paths, http(s)) is returned as is.
+   * For local/MinIO dev environments, maps storage://photos/<file> -> /uploads/photos/<file>
+   * so clients on any Wi-Fi IP or tunnel resolve via the API host cleanly.
    */
   static async resolveUrl(ref: string): Promise<string> {
-    if (!ref.startsWith(STORAGE_SCHEME)) return ref;
+    if (!ref || !ref.startsWith(STORAGE_SCHEME)) return ref;
     const key = ref.slice(STORAGE_SCHEME.length);
-    return getSignedUrl(this.signer, new GetObjectCommand({ Bucket: ENV.STORAGE.S3.BUCKET, Key: key }), {
-      expiresIn: ENV.STORAGE.S3.SIGNED_URL_TTL_SECONDS,
-    });
+    const pub = (ENV.STORAGE.S3.PUBLIC_ENDPOINT || '').toLowerCase();
+    const internal = (ENV.STORAGE.S3.ENDPOINT || '').toLowerCase();
+    const isLocalOrMinio =
+      !this.isS3 ||
+      !pub ||
+      internal.includes('minio') ||
+      pub.includes('localhost') ||
+      pub.includes('127.0.0.1') ||
+      /https?:\/\/(192\.168\.|10\.|172\.)/.test(pub);
+
+    if (isLocalOrMinio) {
+      return `/uploads/${key}`;
+    }
+
+    try {
+      return await getSignedUrl(this.signer, new GetObjectCommand({ Bucket: ENV.STORAGE.S3.BUCKET, Key: key }), {
+        expiresIn: ENV.STORAGE.S3.SIGNED_URL_TTL_SECONDS,
+      });
+    } catch {
+      return `/uploads/${key}`;
+    }
+  }
+
+  /**
+   * Reads a photo buffer from MinIO/S3 when served via /uploads/photos/:filename.
+   */
+  static async readStoredPhoto(filename: string): Promise<{ body: Buffer; contentType: string } | null> {
+    if (!filename || filename.includes('..') || filename.includes('/')) return null;
+    if (!this.isS3) return null;
+    try {
+      const resp = await this.s3.send(
+        new GetObjectCommand({ Bucket: ENV.STORAGE.S3.BUCKET, Key: `${PHOTO_PREFIX}${filename}` })
+      );
+      if (!resp.Body) return null;
+      const bytes = await resp.Body.transformToByteArray();
+      const ext = path.extname(filename).toLowerCase();
+      return {
+        body: Buffer.from(bytes),
+        contentType: resp.ContentType || MIME_BY_EXT[ext] || 'image/jpeg',
+      };
+    } catch {
+      return null;
+    }
   }
 
   /**

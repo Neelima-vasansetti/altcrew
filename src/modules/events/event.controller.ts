@@ -12,6 +12,8 @@ export class EventController {
     try {
       const filters = {
         activity: req.query.activity as any,
+        communityId: req.query.communityId as string,
+        city: req.query.city as string,
         dateFilter: req.query.dateFilter as any,
         maxDistanceKm: req.query.maxDistanceKm ? parseFloat(req.query.maxDistanceKm as string) : undefined,
         level: req.query.level as string,
@@ -53,9 +55,7 @@ export class EventController {
    */
   static async createEvent(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      const hostUser = req.user
-        ? await AuthService.getUserProfile(req.user.sub, req.user)
-        : await AuthService.getOrCreateGuestUser(req.body.hostPhone, req.body.hostName || 'Organiser');
+      const hostUser = await AuthService.getUserProfile(req.user!.sub, req.user);
       const created = await EventService.createEvent(req.body, hostUser);
       res.status(201).json({
         success: true,
@@ -108,7 +108,7 @@ export class EventController {
   static async updateEvent(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      const user = req.user ? await AuthService.getUserProfile(req.user.sub, req.user) : undefined;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
       const updated = await EventService.updateEvent(id, req.body, user);
       res.status(200).json({
         success: true,
@@ -126,8 +126,9 @@ export class EventController {
   static async cancelEvent(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      const user = req.user ? await AuthService.getUserProfile(req.user.sub, req.user) : undefined;
-      const cancelled = await EventService.cancelEvent(id, user);
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
+      const cancelled = await EventService.cancelEvent(id, user, reason);
       res.status(200).json({
         success: true,
         data: { event: cancelled },
@@ -141,14 +142,67 @@ export class EventController {
    * DELETE /api/v1/events/:id
    * Permanently delete an event
    */
-  static async deleteEvent(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static async deleteEvent(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      await EventService.deleteEvent(id);
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      await EventService.deleteEvent(id, user);
       res.status(200).json({
         success: true,
         message: `Event '${id}' has been permanently deleted.`,
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getWaitlistStatus(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const status = await EventService.getWaitlistStatus(id, req.user?.sub);
+      res.status(200).json({ success: true, data: status });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async joinWaitlist(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const result = await EventService.joinWaitlist(id, user);
+      res.status(201).json({ success: true, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async leaveWaitlist(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      await EventService.leaveWaitlist(id, req.user!.sub);
+      res.status(200).json({ success: true, data: { left: true } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async submitFeedback(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const user = await AuthService.getUserProfile(req.user!.sub, req.user);
+      const feedback = await EventService.submitFeedback(id, user, req.body || {});
+      res.status(201).json({ success: true, data: { feedback } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  static async getEventFeedback(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { id } = req.params;
+      const items = await EventService.getEventFeedback(id);
+      res.status(200).json({ success: true, data: { feedback: items } });
     } catch (error) {
       next(error);
     }

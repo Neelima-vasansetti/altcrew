@@ -5,13 +5,14 @@ import { requireAuth } from '../../middlewares/auth.middleware';
 
 const router = Router();
 
-// Retrieve 24-hour Flash Album photos & countdown
+// Retrieve 24-hour Flash Album photos & countdown (checked-in users & hosts only)
 router.get(
   '/:eventId',
+  requireAuth,
   AlbumController.getAlbum
 );
 
-// Authenticated: Upload batch of up to 5 photos during vault window
+// Upload batch of up to 5 photos during vault window (Page 14 & Event Builder)
 router.post(
   '/:eventId/upload',
   requireAuth,
@@ -26,11 +27,30 @@ router.post(
   AlbumController.findMyPhotos
 );
 
-// Authenticated: Delete photo (owner or organiser moderation)
+// Delete photo (owner or event host moderation)
 router.delete(
   '/:eventId/photos/:photoId',
   requireAuth,
   AlbumController.deletePhoto
+);
+
+// Photo removal requests & moderation (Screens 67 & Host 59b)
+router.get(
+  '/:eventId/removals',
+  requireAuth,
+  AlbumController.getRemovalRequests
+);
+
+router.post(
+  '/:eventId/photos/:photoId/removal-request',
+  requireAuth,
+  AlbumController.createRemovalRequest
+);
+
+router.post(
+  '/:eventId/removals/:requestId/resolve',
+  requireAuth,
+  AlbumController.resolveRemovalRequest
 );
 
 export const albumRoutes = router;

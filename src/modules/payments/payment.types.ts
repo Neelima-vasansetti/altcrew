@@ -12,6 +12,7 @@ export interface CreateOrderDto {
   waiverVersion?: string;
   nameVisibility?: boolean;
   seats?: number;
+  questionnaireAnswers?: Array<{ id?: string; question: string; answer: string }>;
 }
 
 export interface VerifyPaymentDto {
@@ -27,4 +28,5 @@ export interface RazorpayOrderResponse {
   currency: string;
   keyId: string; // Public key ID for client checkout
   receipt: string;
+  testMode?: boolean;
 }

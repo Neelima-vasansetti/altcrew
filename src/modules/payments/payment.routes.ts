@@ -1,13 +1,13 @@
 import { Router } from 'express';
 import { PaymentController } from './payment.controller';
-import { optionalAuth } from '../../middlewares/auth.middleware';
+import { optionalAuth, requireAuth } from '../../middlewares/auth.middleware';
 
 const router = Router();
 
-// Create Razorpay server order with anti-tamper amount
-router.post('/create-order', optionalAuth, PaymentController.createOrder);
+// Create Razorpay server order with anti-tamper amount (Authenticated)
+router.post('/create-order', requireAuth, PaymentController.createOrder);
 
-// Verify Razorpay HMAC signature and issue ticket directly to PostgreSQL
+// Verify Razorpay HMAC signature and issue ticket directly to PostgreSQL (Authenticated or checkout-page HMAC proof)
 router.post('/verify', optionalAuth, PaymentController.verifyPayment);
 
 // Razorpay sends a signed raw JSON payload; no client authentication is used here.
@@ -23,8 +23,8 @@ router.get('/checkout-page', PaymentController.renderCheckoutPage);
 router.get('/order-status/:orderId', PaymentController.checkOrderStatus);
 
 // Host payment onboarding & verification endpoints
-router.post('/host-onboarding', PaymentController.hostOnboarding);
-router.get('/host-status/:hostPhone', PaymentController.getHostPaymentStatus);
-router.post('/host-status-toggle', PaymentController.updateHostPaymentStatus);
+router.post('/host-onboarding', requireAuth, PaymentController.hostOnboarding);
+router.get('/host-status/:hostPhone', requireAuth, PaymentController.getHostPaymentStatus);
+router.post('/host-status-toggle', requireAuth, PaymentController.updateHostPaymentStatus);
 
 export const paymentRoutes = router;
