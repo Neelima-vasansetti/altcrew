@@ -74,9 +74,9 @@ export class DatabaseService {
       // 3. Auto-create the events table if it doesn't exist
       await this.ensureEventsTable();
     } catch (err: any) {
-      console.error('[DB] ❌ Failed to connect to PostgreSQL:', err?.message || err?.code || String(err));
+      console.error('[DB] ❌ CRITICAL: Failed to connect to PostgreSQL:', err?.message || err?.code || String(err));
+      console.error('[DB] ⚠️ Running in degraded local JSON cache mode — writes will NOT persist to PostgreSQL until PG is reachable!');
       this.initialized = true;
-      // Do not crash, keep local JSON cache alive as resilient fallback
     }
   }
 
@@ -125,6 +125,18 @@ export class DatabaseService {
           ADD COLUMN IF NOT EXISTS remind_at_km NUMERIC(8, 2),
           ADD COLUMN IF NOT EXISTS is_retired BOOLEAN NOT NULL DEFAULT false,
           ADD COLUMN IF NOT EXISTS today_photo_url TEXT;
+      `);
+      await this.pool.query(`
+        ALTER TABLE communities
+          ADD COLUMN IF NOT EXISTS page_color VARCHAR(32),
+          ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS shared_settings JSONB,
+          ADD COLUMN IF NOT EXISTS instagram_handle VARCHAR(128),
+          ADD COLUMN IF NOT EXISTS owner_transfer_pending JSONB;
+      `);
+      await this.pool.query(`
+        ALTER TABLE app_events
+          ADD COLUMN IF NOT EXISTS hide_exact_address BOOLEAN NOT NULL DEFAULT false;
       `);
       await this.pool.query(`
         CREATE TABLE IF NOT EXISTS public.event_waitlist (

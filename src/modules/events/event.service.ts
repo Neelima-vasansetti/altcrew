@@ -11,6 +11,7 @@ import { DatabaseService } from '../../database/db.service';
 import { MediaStorageService } from '../albums/media-storage.service';
 import { CommunityService } from '../communities/community.service';
 import { SmsService } from '../auth/sms.service';
+import { getEventStartTime } from '../../utils/ticket-qr.util';
 
 export class EventService {
   private static events = new Map<string, AltEventRecord>();
@@ -442,6 +443,17 @@ export class EventService {
    * Creates an event (restricted to Organiser role).
    */
   static async createEvent(dto: CreateEventDto, hostUser: UserRecord): Promise<AltEventRecord> {
+    if (dto.date) {
+      const startDt = getEventStartTime({ date: dto.date, time: dto.time || '06:00 AM' });
+      if (startDt && startDt.getTime() <= Date.now()) {
+        throw {
+          statusCode: 400,
+          code: 'EVENT_IN_PAST',
+          message: 'Events cannot be created for a past date or time. Please choose a future time.',
+        };
+      }
+    }
+
     const norm = (val?: string) => (val || '').trim().toLowerCase().replace(/\s+/g, ' ');
     const dedupSignature = [
       hostUser.id,

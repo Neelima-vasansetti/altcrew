@@ -12,7 +12,7 @@ router.get(
   AlbumController.getAlbum
 );
 
-// Upload batch of up to 5 photos during vault window (Page 14 & Event Builder)
+// Upload batch of up to 25 photos during vault window (Page 14 & Event Builder)
 router.post(
   '/:eventId/upload',
   requireAuth,

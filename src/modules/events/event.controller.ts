@@ -2,6 +2,12 @@ import { Request, Response, NextFunction } from 'express';
 import { EventService } from './event.service';
 import { AuthenticatedRequest } from '../../middlewares/auth.middleware';
 import { AuthService } from '../auth/auth.service';
+import { getLateRegistrationStatus } from '../../utils/ticket-qr.util';
+
+const withRegistrationMeta = <T extends Record<string, any>>(event: T) => ({
+  ...event,
+  ...getLateRegistrationStatus(event),
+});
 
 export class EventController {
   /**
@@ -23,9 +29,10 @@ export class EventController {
       };
 
       const events = await EventService.getEvents(filters);
+      const enriched = events.map((e: any) => withRegistrationMeta(e));
       res.status(200).json({
         success: true,
-        data: { events, count: events.length },
+        data: { events: enriched, count: enriched.length },
       });
     } catch (error) {
       next(error);
@@ -42,7 +49,7 @@ export class EventController {
       const event = await EventService.getEventById(id);
       res.status(200).json({
         success: true,
-        data: { event },
+        data: { event: withRegistrationMeta(event) },
       });
     } catch (error) {
       next(error);

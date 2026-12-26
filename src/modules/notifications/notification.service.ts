@@ -8,6 +8,39 @@ export const setNotificationEmitter = (emitter: NotificationEmitter): void => {
   notificationEmitter = emitter;
 };
 
+export function resolveNotificationAudience(item: Partial<NotificationItem>): 'guest' | 'host' {
+  const explicit = item.audience || item.metadata?.audience || item.metadata?.role;
+  if (explicit === 'host' || explicit === 'organiser') return 'host';
+  if (explicit === 'guest' || explicit === 'attendee') return 'guest';
+
+  const screen = String(item.actionScreen || '').toLowerCase();
+  if (screen.startsWith('host_')) return 'host';
+
+  const metaType = String(item.metadata?.type || '').toLowerCase();
+  if (
+    metaType.startsWith('host_') ||
+    metaType.includes('payout') ||
+    metaType.includes('kyc') ||
+    metaType.includes('cohost') ||
+    metaType.includes('removal_request')
+  ) {
+    return 'host';
+  }
+
+  const text = `${item.title || ''} ${item.subtitle || ''}`.toLowerCase();
+  if (
+    text.includes('photo removal') ||
+    text.includes('payout') ||
+    text.includes('co-host invite') ||
+    text.includes('new ticket booked') ||
+    text.includes('kyc')
+  ) {
+    return 'host';
+  }
+
+  return 'guest';
+}
+
 class NotificationService {
   private notifications: NotificationItem[] = [];
   private initPromise: Promise<void> | null = null;
@@ -40,7 +73,7 @@ class NotificationService {
     }
   }
 
-  async getNotifications(userId?: string): Promise<NotificationItem[]> {
+  async getNotifications(userId?: string, audience?: 'guest' | 'host'): Promise<NotificationItem[]> {
     if (!userId) return [];
     await this.init();
     if (DatabaseService.isConnected()) {
@@ -48,9 +81,16 @@ class NotificationService {
       this.notifications = rows.map((r: any) => ({
         ...r,
         timestamp: r.timestamp ? new Date(r.timestamp).toISOString() : new Date().toISOString(),
+        audience: resolveNotificationAudience(r),
       }));
     }
-    return this.notifications.filter((n) => n.userId === userId);
+    return this.notifications.filter((n) => {
+      if (n.userId !== userId) return false;
+      if (audience === 'guest' || audience === 'host') {
+        return resolveNotificationAudience(n) === audience;
+      }
+      return true;
+    });
   }
 
   async addNotification(item: Partial<NotificationItem>): Promise<NotificationItem> {
@@ -69,6 +109,7 @@ class NotificationService {
     );
     if (recentDup) return recentDup;
 
+    const resolvedAudience = resolveNotificationAudience(item);
     const newNotif: NotificationItem = {
       id: item.id || `notif_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       title: item.title || 'NEW NOTIFICATION',
@@ -79,7 +120,11 @@ class NotificationService {
       timeDisplay: item.timeDisplay || 'Just now',
       read: item.read ?? false,
       actionScreen: item.actionScreen,
-      metadata: item.metadata,
+      audience: resolvedAudience,
+      metadata: {
+        ...(item.metadata || {}),
+        audience: resolvedAudience,
+      },
       userId: item.userId,
     };
 

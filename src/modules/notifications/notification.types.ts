@@ -9,5 +9,6 @@ export interface NotificationItem {
   timeDisplay: string;
   read: boolean;
   actionScreen?: string;
+  audience?: 'guest' | 'host';
   metadata?: Record<string, any>;
 }

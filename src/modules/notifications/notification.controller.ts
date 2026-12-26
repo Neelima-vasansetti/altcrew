@@ -6,7 +6,12 @@ import { AuthenticatedRequest } from '../../middlewares/auth.middleware';
 export class NotificationController {
   static async getNotifications(req: AuthenticatedRequest, res: Response) {
     const userId = req.user!.sub;
-    const list = await notificationService.getNotifications(userId);
+    const rawAudience = String(req.query.audience || '').toLowerCase();
+    const audience =
+      rawAudience === 'host' || rawAudience === 'guest'
+        ? (rawAudience as 'guest' | 'host')
+        : undefined;
+    const list = await notificationService.getNotifications(userId, audience);
     res.json({
       success: true,
       data: list,

@@ -45,6 +45,7 @@ router.post(
 router.post(
   '/',
   requireAuth,
+  requireRole('organiser'),
   EventValidator.validateCreateEvent,
   EventController.createEvent
 );
@@ -93,7 +94,8 @@ router.post(
 
 router.get(
   '/:id/feedback',
-  optionalAuth,
+  requireAuth,
+  requireRole('organiser'),
   EventController.getEventFeedback
 );
 

@@ -350,3 +350,68 @@ export function verifySafeTicketQrPayload(qrString: string): {
     return { valid: false, expired: false, reason: 'Unrecognized pass format' };
   }
 }
+
+export const LATE_REGISTRATION_GRACE_MINUTES = 20;
+
+export function getEventStartTime(event?: { date?: string; time?: string } | null): Date | null {
+  if (!event?.date) return null;
+  const { year, month, day } = extractDateParts(event.date);
+  const { hours, minutes } = parseTimeParts(event.time || '06:00 AM');
+  const dt = new Date(year, month, day, hours, minutes, 0, 0);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+export function getRegistrationCloseTime(event?: {
+  date?: string;
+  time?: string;
+  lateRegistrationGraceMinutes?: number;
+} | null): Date | null {
+  const start = getEventStartTime(event);
+  if (!start) return null;
+  const graceMinutes =
+    typeof event?.lateRegistrationGraceMinutes === 'number' &&
+    Number.isFinite(event.lateRegistrationGraceMinutes) &&
+    event.lateRegistrationGraceMinutes >= 0
+      ? event.lateRegistrationGraceMinutes
+      : LATE_REGISTRATION_GRACE_MINUTES;
+  return new Date(start.getTime() + graceMinutes * 60 * 1000);
+}
+
+export function getLateRegistrationStatus(
+  event?: {
+    date?: string;
+    time?: string;
+    status?: string;
+    lateRegistrationGraceMinutes?: number;
+  } | null,
+  nowMs: number = Date.now()
+): {
+  registrationCloseTime: string | null;
+  isLateRegistrationOpen: boolean;
+  lateRegistrationMinutesLeft: number;
+  isRegistrationClosed: boolean;
+} {
+  const start = getEventStartTime(event);
+  const close = getRegistrationCloseTime(event);
+  if (!start || !close) {
+    return {
+      registrationCloseTime: null,
+      isLateRegistrationOpen: false,
+      lateRegistrationMinutesLeft: 0,
+      isRegistrationClosed: event?.status === 'cancelled' || event?.status === 'completed',
+    };
+  }
+  const closeMs = close.getTime();
+  const startMs = start.getTime();
+  const isInactive = event?.status === 'cancelled' || event?.status === 'completed';
+  const isLateOpen = !isInactive && nowMs >= startMs && nowMs <= closeMs;
+  const isClosed = isInactive || nowMs > closeMs;
+  const minsLeft = isLateOpen ? Math.max(0, Math.ceil((closeMs - nowMs) / 60000)) : 0;
+
+  return {
+    registrationCloseTime: close.toISOString(),
+    isLateRegistrationOpen: isLateOpen,
+    lateRegistrationMinutesLeft: minsLeft,
+    isRegistrationClosed: isClosed,
+  };
+}

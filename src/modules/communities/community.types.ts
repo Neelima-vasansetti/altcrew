@@ -32,6 +32,12 @@ export interface CheckInStaffRecord {
   createdAt: string;
 }
 
+export interface CommunitySharedSettings {
+  shareBank?: boolean;
+  shareRules?: boolean;
+  shareTeam?: boolean;
+}
+
 export interface CommunityRecord {
   id: string;
   name: string;
@@ -44,6 +50,10 @@ export interface CommunityRecord {
   hostOwnerId: string;
   hostPhone?: string;
   locationCity: string;
+  instagramHandle?: string;
+  pageColor?: string;
+  isHidden?: boolean;
+  sharedSettings?: CommunitySharedSettings;
   membershipTiers: CommunityMembershipTierRecord[];
   announcements: CommunityAnnouncementRecord[];
   staffMembers: CheckInStaffRecord[];
@@ -58,6 +68,10 @@ export interface CreateCommunityDto {
   logoUrl?: string;
   coverUrl?: string;
   hostPhone?: string;
+  instagramHandle?: string;
+  pageColor?: string;
+  isHidden?: boolean;
+  sharedSettings?: CommunitySharedSettings;
 }
 
 export interface UpdateCommunityDto {
@@ -67,6 +81,10 @@ export interface UpdateCommunityDto {
   locationCity?: string;
   logoUrl?: string;
   coverUrl?: string;
+  instagramHandle?: string;
+  pageColor?: string;
+  isHidden?: boolean;
+  sharedSettings?: CommunitySharedSettings;
 }
 
 export interface UpsertMembershipTierDto {

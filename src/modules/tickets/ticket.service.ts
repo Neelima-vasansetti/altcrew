@@ -13,9 +13,12 @@ import { WhatsAppBackendService } from './whatsapp.service';
 import { PushNotificationService } from '../notifications/push.service';
 import { DatabaseService } from '../../database/db.service';
 import {
+  extractDateParts,
   generateSafeTicketQrPayload,
+  getRegistrationCloseTime,
   isTicketExpired,
   parseEventEndDateTime,
+  parseTimeParts,
 } from '../../utils/ticket-qr.util';
 
 export class TicketService {
@@ -179,7 +182,22 @@ export class TicketService {
       // Waiver module optional
     }
 
-    // 1. Capacity & Inventory Check
+    // 1. Status, Late-Registration Grace Window & Capacity Check
+    if (event.status === 'cancelled' || event.status === 'completed') {
+      throw {
+        statusCode: 400,
+        code: 'EVENT_NOT_OPEN',
+        message: 'Registration is closed for this event.',
+      };
+    }
+    const closeTime = getRegistrationCloseTime(event);
+    if (closeTime && Date.now() > closeTime.getTime()) {
+      throw {
+        statusCode: 400,
+        code: 'REGISTRATION_CLOSED',
+        message: 'Registration closed 20 minutes after the event started.',
+      };
+    }
     if (event.capacity && event.attendeeCount >= event.capacity) {
       throw {
         statusCode: 400,
@@ -737,15 +755,47 @@ export class TicketService {
    */
   static async cancelTicket(ticketId: string, reason?: string, actor?: UserRecord): Promise<TicketRecord> {
     const ticket = await this.getTicketById(ticketId);
-    if (actor && ticket.userId !== actor.id) {
-      const event = await EventService.getEventById(ticket.eventId);
+    const event = await EventService.getEventById(ticket.eventId).catch(() => null);
+    if (actor && ticket.userId !== actor.id && event) {
       await EventService.assertEventAuthorized(event, actor);
     }
     if (ticket.status === 'cancelled') return ticket;
 
     const seats = Math.max(1, Number(ticket.seats) || 1);
+    const policy = String(event?.refundPolicy || '').trim().toLowerCase();
+    let refundEligible = ticket.price > 0;
+
+    if (refundEligible) {
+      if (
+        policy.includes('no refund') ||
+        policy.includes('non-refundable') ||
+        policy === 'no_refunds'
+      ) {
+        refundEligible = false;
+      } else {
+        const cutoffHours =
+          policy.includes('3 day') || policy.includes('72 hour')
+            ? 72
+            : policy.includes('24 hour') || policy.includes('1 day') || policy.includes('day before')
+              ? 24
+              : null;
+
+        if (cutoffHours !== null && (event?.date || ticket.eventDate)) {
+          const { year, month, day } = extractDateParts(event?.date || ticket.eventDate);
+          const { hours, minutes } = parseTimeParts(event?.time || ticket.eventTime);
+          const eventStartMs = new Date(year, month, day, hours, minutes, 0, 0).getTime();
+          if (!Number.isNaN(eventStartMs) && Date.now() > eventStartMs - cutoffHours * 60 * 60 * 1000) {
+            refundEligible = false;
+          }
+        } else if (policy && !policy.includes('full refund')) {
+          // Custom host refund policy: hold automatic refund for host review
+          refundEligible = false;
+        }
+      }
+    }
+
     ticket.status = 'cancelled';
-    ticket.paymentStatus = ticket.price > 0 ? 'refund_initiated' : 'cancelled';
+    ticket.paymentStatus = refundEligible ? 'refund_initiated' : 'cancelled';
     if (reason) {
       (ticket as any).cancelReason = reason;
     }

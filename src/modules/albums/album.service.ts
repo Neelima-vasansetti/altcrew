@@ -12,6 +12,8 @@ import {
 } from './album.types';
 import { MediaStorageService } from './media-storage.service';
 import { DatabaseService } from '../../database/db.service';
+import { notificationService } from '../notifications/notification.service';
+import { PushNotificationService } from '../notifications/push.service';
 
 export class AlbumService {
   /** Replaces stored object references with short-lived pre-signed URLs for the client response. */
@@ -575,42 +577,96 @@ export class AlbumService {
     const reasonText = (payload.reason || "I'm in it and don't want to be").trim();
     const note = (payload.note || '').trim();
 
-    if (DatabaseService.isConnected()) {
-      const res = await DatabaseService.query(
-        `INSERT INTO public.photo_removals
-          (photo_id, reason, removed_by_user_id, event_id, photo_uri, added_by, added_at_label, reason_text, note, status)
-         VALUES ($1, 'subject_request', $2, $3, $4, $5, $6, $7, $8, 'pending')
-         RETURNING id::text as id, created_at as "createdAt";`,
-        [photoId, user.id, eventId, resolvedUri, addedBy, addedAtLabel, reasonText, note]
-      );
-      return {
-        id: res.rows[0].id,
-        eventId,
-        photoId,
-        photoUri: resolvedUri ? await MediaStorageService.resolveUrl(resolvedUri) : '',
-        reason: reasonText,
-        note,
-        addedBy,
-        addedAtLabel,
-        status: 'pending',
-        createdAt: res.rows[0].createdAt,
-      };
+    const record: PhotoRemovalRequestRecord = DatabaseService.isConnected()
+      ? await (async () => {
+          const res = await DatabaseService.query(
+            `INSERT INTO public.photo_removals
+              (photo_id, reason, removed_by_user_id, event_id, photo_uri, added_by, added_at_label, reason_text, note, status)
+             VALUES ($1, 'subject_request', $2, $3, $4, $5, $6, $7, $8, 'pending')
+             RETURNING id::text as id, created_at as "createdAt";`,
+            [photoId, user.id, eventId, resolvedUri, addedBy, addedAtLabel, reasonText, note]
+          );
+          return {
+            id: res.rows[0].id,
+            eventId,
+            photoId,
+            photoUri: resolvedUri ? await MediaStorageService.resolveUrl(resolvedUri) : '',
+            reason: reasonText,
+            note,
+            addedBy,
+            addedAtLabel,
+            status: 'pending' as const,
+            createdAt: res.rows[0].createdAt,
+          };
+        })()
+      : (() => {
+          const localRec: PhotoRemovalRequestRecord = {
+            id: `rem_${Date.now()}`,
+            eventId,
+            photoId,
+            photoUri: resolvedUri,
+            reason: reasonText,
+            note,
+            addedBy,
+            addedAtLabel,
+            status: 'pending',
+            createdAt: new Date().toISOString(),
+          };
+          const existing = this.removalRequests.get(eventId) || [];
+          this.removalRequests.set(eventId, [localRec, ...existing]);
+          return localRec;
+        })();
+
+    // Notify the event host (in-app + WebSocket pop-up + push) strictly in 'host' audience
+    try {
+      const event = await EventService.getEventById(eventId).catch(() => null);
+      const hostUserId =
+        (event as any)?.hostOwnerId ||
+        (event as any)?.hostId ||
+        '';
+      const eventTitle = event?.title || 'your event';
+      const requesterMsg = note ? `${reasonText} — "${note}"` : reasonText;
+      const notifTitle = 'Photo removal request';
+      const notifBody = `Guest asked to remove a photo from ${eventTitle}: ${requesterMsg}`;
+
+      if (hostUserId) {
+        await notificationService.addNotification({
+          userId: hostUserId,
+          title: notifTitle,
+          subtitle: eventTitle,
+          message: notifBody,
+          category: 'album',
+          audience: 'host',
+          actionScreen: 'host_flash_album_removals',
+          metadata: {
+            audience: 'host',
+            type: 'host_photo_removal_request',
+            eventId,
+            photoId,
+            requestId: record.id,
+            reason: reasonText,
+            note,
+          },
+        });
+
+        await PushNotificationService.sendToUser({
+          userId: hostUserId,
+          title: notifTitle,
+          body: notifBody,
+          data: {
+            audience: 'host',
+            type: 'host_photo_removal_request',
+            eventId,
+            photoId,
+            requestId: record.id,
+            actionScreen: 'host_flash_album_removals',
+          },
+        }).catch(() => {});
+      }
+    } catch (notifErr: any) {
+      console.warn('[ALBUM] Host removal notification warning:', notifErr?.message || notifErr);
     }
 
-    const record: PhotoRemovalRequestRecord = {
-      id: `rem_${Date.now()}`,
-      eventId,
-      photoId,
-      photoUri: resolvedUri,
-      reason: reasonText,
-      note,
-      addedBy,
-      addedAtLabel,
-      status: 'pending',
-      createdAt: new Date().toISOString(),
-    };
-    const existing = this.removalRequests.get(eventId) || [];
-    this.removalRequests.set(eventId, [record, ...existing]);
     return record;
   }
 
